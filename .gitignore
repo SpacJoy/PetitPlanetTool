@@ -45,3 +45,7 @@ Thumbs.db
 *.bak
 *.bak.*
 *.bak_*
+
+# 打包输出目录
+publish_full/
+publish_lite/
