@@ -963,14 +963,78 @@ static int ds_cursor_disabled(void) {
     return val;
 }
 
+// ---- 模拟光标：灵敏度 + 平滑 ----
+// 原实现 `dx = rx / 400` 是整数除法，摇杆值 ±32767 缩到最大 ±81 像素，
+// 且小位移被整数截断成 0（死区 4000 → 最小步进 10px），移动呈 10px 一跳的阶梯。
+// 现在改成：浮点速度曲线 + 亚像素余数累加 + 指数平滑，位移连续无阶梯。
+static int   g_cursor_sens = 100;        // 模拟光标灵敏度（30~300%，注册表 CursorSensitivity）
+static DWORD g_cursor_sens_tick = 0;     // 灵敏度读注册表节流（500ms）
+static double g_move_rem_x = 0.0;        // X 亚像素余数（不足 1 像素的部分留到下一帧）
+static double g_move_rem_y = 0.0;        // Y 亚像素余数
+static double g_move_smooth_x = 0.0;     // X 平滑后的速度（指数平滑，抑制摇杆抖动）
+static double g_move_smooth_y = 0.0;     // Y 平滑后的速度
+
 static void mouse_move(int rx, int ry) {
+    // 灵敏度：500ms 读一次注册表（每帧读会拖慢 60Hz 轮询）
+    DWORD now = GetTickCount();
+    if (!g_cursor_sens_tick || (int)(now - g_cursor_sens_tick) > 500) {
+        g_cursor_sens_tick = now;
+        int s = read_reg("CursorSensitivity");
+        if (s < 30) s = 30;
+        if (s > 300) s = 300;
+        if (s <= 0) s = 100;
+        g_cursor_sens = s;
+    }
+
+    // 归一化到 [-1, 1]
+    double nx = (double)rx / 32767.0;
+    double ny = (double)ry / 32767.0;
+    double ax = nx < 0 ? -nx : nx;
+    double ay = ny < 0 ? -ny : ny;
+    if (ax > 1.0) ax = 1.0;
+    if (ay > 1.0) ay = 1.0;
+
+    // 速度曲线：线性 + 平方混合。小推杆时线性项为主（细调），大推杆时平方项加速（快速移动）。
+    // 纯线性手感"肉"，纯平方小推杆时几乎不动，都不好用。
+    double vx = (0.35 * ax + 0.65 * ax * ax) * (nx < 0 ? -1.0 : 1.0);
+    double vy = (0.35 * ay + 0.65 * ay * ay) * (ny < 0 ? -1.0 : 1.0);
+
+    // 指数平滑：抑制摇杆回中时的抖动和微小跳变。
+    // alpha=0.5 相当于"半跟随"——既滤掉单帧噪声，又不产生明显拖滞感。
+    const double alpha = 0.5;
+    g_move_smooth_x += (vx - g_move_smooth_x) * alpha;
+    g_move_smooth_y += (vy - g_move_smooth_y) * alpha;
+
+    // 基准速度：满推杆每帧（60Hz）约 66 像素 ≈ 4000 像素/秒，再乘灵敏度百分比。
+    // 用户实测原 100%（22 像素/帧）太慢，要求把原 300% 档当作新的 100% 基准，
+    // 所以整体提速 3 倍：现在 100% = 旧 300%，300% = 旧 900%。
+    const double base = 66.0 * ((double)g_cursor_sens / 100.0);
+
+    // 亚像素累加：小数部分留到下一帧，避免慢速移动时被整数截断成 0（原来会卡住不动）
+    double fx = g_move_smooth_x * base + g_move_rem_x;
+    double fy = -g_move_smooth_y * base + g_move_rem_y;   // Y 反转（摇杆上推为负）
+    long dx = (long)(fx >= 0 ? fx + 0.5 : fx - 0.5);
+    long dy = (long)(fy >= 0 ? fy + 0.5 : fy - 0.5);
+    g_move_rem_x = fx - (double)dx;
+    g_move_rem_y = fy - (double)dy;
+
+    if (dx == 0 && dy == 0) return;   // 位移不足 1 像素，本帧不发（余数已保留）
+
     INPUT input;
     memset(&input, 0, sizeof(input));
     input.type = INPUT_MOUSE;
-    input.mi.dx = rx / 400;    // 灵敏度：摇杆值缩放成像素
-    input.mi.dy = -ry / 400;   // Y 反转（摇杆上推为负）
+    input.mi.dx = dx;
+    input.mi.dy = dy;
     input.mi.dwFlags = MOUSEEVENTF_MOVE;
     SendInput(1, &input, sizeof(input));
+}
+
+// 触发键松开时调用：清掉平滑状态和余数，避免下次按下时残留旧速度导致光标"窜"一下
+static void mouse_move_reset(void) {
+    g_move_rem_x = 0.0;
+    g_move_rem_y = 0.0;
+    g_move_smooth_x = 0.0;
+    g_move_smooth_y = 0.0;
 }
 
 static void mouse_click(int down) {
@@ -1026,6 +1090,9 @@ static void handle_mouse_emulation(void) {
 
     // 触发键按住期间：屏蔽右摇杆（游戏读不到→不转视角），右摇杆变成纯模拟鼠标
     g_view_block = held;
+
+    // 触发键没按住：清掉平滑状态，否则下次按下时残留速度会让光标"窜"一下
+    if (!held) mouse_move_reset();
 
     for (int slot = 0; slot < 4; slot++) {
         XINPUT_STATE st;
@@ -1320,10 +1387,13 @@ static void poll(void) {
             last_km = km;
         }
 
-        if (gp && !km) {
+        // 手柄模式开启期间：只响应手柄活动，不响应键鼠活动。
+        // 原因（实测）：游戏自己切到手柄模式后是稳定的（光标消失），
+        //   之后用户用鼠标点「开始游戏」完全不影响手柄。
+        //   但工具箱的「键鼠活动 → 切键鼠模式」会把手柄模式切掉，手柄立刻失效。
+        //   所以手柄模式开启期间一律不切键鼠；想用键鼠就关掉工具箱的「手柄模式」开关。
+        if (gp) {
             switch_mode(MODE_GAMEPAD);
-        } else if (km && !gp) {
-            switch_mode(MODE_KEYMOUSE);
         }
 
         // 手柄模式下启用「手柄模拟鼠标」

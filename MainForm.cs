@@ -62,6 +62,7 @@ namespace PetitPlanetTool
         private bool _cursorBlockView;        // 呼出光标时切键鼠屏蔽视角（默认关，因切键鼠会导致部分界面呼不出鼠标）
         private int _touchSensitivity = 100;  // PS 手柄触控板灵敏度（30~300）
         private int _touchDeadzone = 0;       // PS 手柄触控板防抖像素（0~12）
+        private int _cursorSensitivity = 100; // 模拟光标灵敏度（30~300），触发键+摇杆移光标的速度
         private bool _dsEnhanced = false;     // 蓝牙增强模式（切 0x31 报告，触控板需要；个别情况下游戏读不到手柄）
         private bool _restoringConfig;        // 启动恢复开关状态时，抑制 CheckedChanged 副作用
         private bool _fpsEnabled;             // 帧率解锁开关持久化状态
@@ -82,6 +83,7 @@ namespace PetitPlanetTool
         private NoWheelTrackBar _bgSlider;       // 后台降帧滑块
         private NoWheelTrackBar _sensSlider;     // 触控板灵敏度滑块
         private NoWheelTrackBar _deadSlider;     // 触控板防抖滑块
+        private NoWheelTrackBar _curSensSlider;  // 模拟光标灵敏度滑块
         private CheckBox _dsEnhancedBox;      // 蓝牙增强模式复选框
         private CheckBox _autoStartBox;       // 自动启动游戏复选框
         private CheckBox _autoExitBox;        // 自动退出复选框
@@ -472,6 +474,22 @@ namespace PetitPlanetTool
             };
             mappingBtn.Click += (s, e) => ShowMappingDialog();
             padCard.Controls.Add(mappingBtn);
+
+            var curSensRow = MakeRow();
+            curSensRow.Controls.Add(new Label { Text = "模拟光标灵敏度：", ForeColor = TextMain, AutoSize = true, Margin = new Padding(0, 0, 8, 0) });
+            var curSensValue = new Label { Text = _cursorSensitivity + "%", ForeColor = Accent, AutoSize = true, Margin = new Padding(0) };
+            curSensRow.Controls.Add(curSensValue);
+            padCard.Controls.Add(curSensRow);
+            _curSensSlider = new NoWheelTrackBar
+            {
+                Minimum = 30, Maximum = 300, Value = _cursorSensitivity,
+                TickStyle = TickStyle.None,
+                Size = new Size(CardW - 32, 40),
+                BackColor = Card,
+                Margin = new Padding(0)
+            };
+            _curSensSlider.ValueChanged += (s, e) => { _cursorSensitivity = _curSensSlider.Value; curSensValue.Text = _curSensSlider.Value + "%"; SaveCursorSensitivity(); };
+            padCard.Controls.Add(_curSensSlider);
 
             var sensRow = MakeRow();
             sensRow.Controls.Add(new Label { Text = "触控板灵敏度：", ForeColor = TextMain, AutoSize = true, Margin = new Padding(0, 0, 8, 0) });
@@ -1567,6 +1585,7 @@ namespace PetitPlanetTool
                 if (key?.GetValue("CursorBlockView") is int bv) _cursorBlockView = bv != 0;
                 if (key?.GetValue("TouchSensitivity") is int sens) _touchSensitivity = sens;
                 if (key?.GetValue("TouchDeadzone") is int dz) _touchDeadzone = dz;
+                if (key?.GetValue("CursorSensitivity") is int cs && cs >= 30 && cs <= 300) _cursorSensitivity = cs;
                 // 每次启动都回到普通模式：增强模式会挡住游戏读手柄，不该被上次会话的勾选带进来
                 _dsEnhanced = false;
                 SaveDsEnhanced();
@@ -1709,6 +1728,8 @@ namespace PetitPlanetTool
                 _sensSlider.Value = 100;
                 _touchDeadzone = 0;
                 _deadSlider.Value = 0;
+                _cursorSensitivity = 100;
+                _curSensSlider.Value = 100;
 
                 _autoStart = false;
                 _autoStartBox.Checked = false;
@@ -1731,6 +1752,7 @@ namespace PetitPlanetTool
             SaveTouchMode(0);
             SaveTouchSensitivity();
             SaveTouchDeadzone();
+            SaveCursorSensitivity();
             SaveAutoStart();
             SaveAutoExit();
             SaveInputDebug();
@@ -1808,6 +1830,16 @@ namespace PetitPlanetTool
             {
                 using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
                 key?.SetValue("TouchSensitivity", _touchSensitivity);
+            }
+            catch { }
+        }
+
+        private void SaveCursorSensitivity()
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("CursorSensitivity", _cursorSensitivity);
             }
             catch { }
         }
