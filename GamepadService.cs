@@ -81,6 +81,24 @@ namespace PetitPlanetTool
                 return false;
             }
 
+            // PID 存活校验：OpenProcess 对已退出的 PID 仍可能返回有效句柄，
+            // 但后续 VirtualAllocEx 会直接报错误码 5（ERROR_ACCESS_DENIED），
+            // 表现成"注入失败"却查不出原因。这里先挡掉失效 PID。
+            try
+            {
+                using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                if (proc.HasExited)
+                {
+                    LastError = $"游戏进程 (pid {pid}) 已退出，请重新启动游戏后再试。";
+                    return false;
+                }
+            }
+            catch (ArgumentException)
+            {
+                LastError = $"游戏进程 (pid {pid}) 不存在或已退出，请重新启动游戏后再试。";
+                return false;
+            }
+
             var handle = Native.OpenProcess(Access, false, (uint)pid);
             if (handle == IntPtr.Zero)
             {
@@ -103,7 +121,10 @@ namespace PetitPlanetTool
                 var remoteMem = Native.VirtualAllocEx(handle, IntPtr.Zero, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
                 if (remoteMem == IntPtr.Zero)
                 {
-                    LastError = $"VirtualAllocEx 失败，错误码 {Marshal.GetLastWin32Error()}";
+                    int err = Marshal.GetLastWin32Error();
+                    LastError = err == 5
+                        ? "VirtualAllocEx 被拒绝（错误码 5）。按顺序排查：① 火绒/360/Defender 等杀软拦截 —— 把游戏目录和本工具箱加入白名单；② 工具箱没用管理员权限运行 —— 右键「以管理员身份运行」；③ 游戏进程受保护（反作弊）。"
+                        : $"VirtualAllocEx 失败，错误码 {err}";
                     return false;
                 }
 

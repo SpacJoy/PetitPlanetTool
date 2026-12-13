@@ -49,3 +49,6 @@ Thumbs.db
 # 打包输出目录
 publish_full/
 publish_lite/
+
+# 验证用临时输出
+verify_nc/
