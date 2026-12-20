@@ -88,13 +88,18 @@ namespace PetitPlanetTool
         private CheckBox _autoStartBox;       // 自动启动游戏复选框
         private CheckBox _autoExitBox;        // 自动退出复选框
         private CheckBox _inputDebugBox;      // 输入诊断日志复选框
-        private bool _padRecoverEnabled = true; // 启动后自动恢复被停用的 Xbox 手柄
+        private bool _padRecoverEnabled = true; // 启动后自动等待并触发手柄恢复/DS5 试验
         private int _padRecoverDelay = 30;      // 等待多久后才接受推左摇杆触发（秒）
+        private int _padRecoverTarget = 0;      // 0=自动，1=Xbox，2=DS5（实验）
+        private bool _padRecoverUiSyncing;
         private CheckBox _padRecoverBox;
         private NoWheelTrackBar _padRecoverSlider;
         private Label _padRecoverDelayValue;
         private Button _padRecoverNowBtn;
         private Label _padRecoverStatus;
+        private RadioButton _padRecoverTargetAuto;
+        private RadioButton _padRecoverTargetXbox;
+        private RadioButton _padRecoverTargetDs;
         private int _padRecoverLastState = -2;
         private DateTime _padRecoverDelayStartUtc = DateTime.MinValue;
         private Form _logForm;                // 独立日志窗口（默认不打开）
@@ -475,20 +480,45 @@ namespace PetitPlanetTool
             detectRow.Controls.Add(btnOpenLog);
             padCard.Controls.Add(detectRow);
 
-            // 启动后恢复被 Unity InputSystem 停用的实体 Xbox 手柄；DualSense 走 HID，不在此路径
+            // Xbox 启动恢复已验证；DS5 用同一 InputSystem.EnableDevice 入口做诊断试验
             var recoverTitle = new Label
             {
-                Text = "启动恢复（Xbox 手柄）", ForeColor = TextMain,
+                Text = "启动恢复（Xbox / DS5 实验）", ForeColor = TextMain,
                 Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
                 AutoSize = true, Margin = new Padding(0, 10, 0, 0)
             };
             padCard.Controls.Add(recoverTitle);
             var recoverSub = new Label
             {
-                Text = "游戏启动时会停用 Xbox 手柄：到时间后推一下左摇杆恢复",
+                Text = "点「立即恢复」后切回并保持游戏前台；过快切回会自动等待稳定再重试。Xbox 已实测可用，DS5 为诊断试验版",
                 ForeColor = TextSub, AutoSize = true, Margin = new Padding(0, 2, 0, 2)
             };
             padCard.Controls.Add(recoverSub);
+
+            RadioButton MakeRecoverTargetRadio(string text, int target)
+            {
+                var r = new RadioButton
+                {
+                    Text = text, ForeColor = TextMain, BackColor = Card, UseVisualStyleBackColor = false,
+                    Checked = _padRecoverTarget == target, AutoSize = true, FlatStyle = FlatStyle.Flat,
+                    Font = new Font("Microsoft YaHei UI", 8.5F), Margin = new Padding(0, 0, 12, 0), Cursor = Cursors.Hand
+                };
+                r.CheckedChanged += (s, e) =>
+                {
+                    if (r.Checked && !_padRecoverUiSyncing) ApplyPadRecoverTarget(target);
+                };
+                return r;
+            }
+            var recoverTargetRow = MakeRow();
+            recoverTargetRow.Margin = new Padding(0, 4, 0, 0);
+            recoverTargetRow.Controls.Add(new Label { Text = "目标：", ForeColor = TextMain, AutoSize = true, Margin = new Padding(0, 0, 4, 0) });
+            _padRecoverTargetAuto = MakeRecoverTargetRadio("自动", 0);
+            _padRecoverTargetXbox = MakeRecoverTargetRadio("Xbox", 1);
+            _padRecoverTargetDs = MakeRecoverTargetRadio("DualSense（实验）", 2);
+            recoverTargetRow.Controls.Add(_padRecoverTargetAuto);
+            recoverTargetRow.Controls.Add(_padRecoverTargetXbox);
+            recoverTargetRow.Controls.Add(_padRecoverTargetDs);
+            padCard.Controls.Add(recoverTargetRow);
 
             _padRecoverBox = new CheckBox
             {
@@ -1036,6 +1066,7 @@ namespace PetitPlanetTool
                 {
                     using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
                     key?.SetValue("PadRecoverState", 0);
+                    key?.SetValue("PadRecoverKind", 0);
                     key?.SetValue("PadRecoverManual", 0);
                 }
                 catch { }
@@ -1078,6 +1109,34 @@ namespace PetitPlanetTool
             catch { }
         }
 
+        private static void SavePadRecoverTarget(int target)
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("PadRecoverTarget", target);
+            }
+            catch { }
+        }
+
+        private void ApplyPadRecoverTarget(int target)
+        {
+            if (_padRecoverTarget == target) return;
+            _padRecoverTarget = target;
+            SavePadRecoverTarget(target);
+            _padRecoverLastState = -2;
+            _padRecoverDelayStartUtc = DateTime.MinValue;
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("PadRecoverState", 0);
+                key?.SetValue("PadRecoverKind", 0);
+                key?.SetValue("PadRecoverManual", 0);
+            }
+            catch { }
+            UpdatePadRecoverUi(0);
+        }
+
         private void SetPadRecoverStatus(string text, Color color)
         {
             if (_padRecoverStatus.Text != text) _padRecoverStatus.Text = text;
@@ -1085,13 +1144,18 @@ namespace PetitPlanetTool
         }
 
         // PadRecoverState 由 DLL 写入：0 空闲/等手柄，1 倒计时，2 等推左摇杆，3 已启用待确认，4 已确认手柄模式，
-        // 10 接口未匹配，11 无唯一可恢复设备，12 调用失败，13 无 XInput 手柄，14 本来就已启用
+        // 5 手动排队等游戏实际前台稳定，6 DS5 停用位未清掉、自动重试中，10 接口未匹配，11 无唯一可恢复设备，
+        // 12 调用失败/未清干净，13 无目标设备，14 本来就已启用，15 多设备需指定目标
         private void UpdatePadRecoverUi(int state)
         {
             bool gamepadActive = _gamepadEnabled && _gamepadRequested;
             bool injectedActive = gamepadActive && _gamepadInjected && _gameSeen;
-            bool canTrigger = injectedActive && state != 3 && state != 4 && state != 14;
+            bool canTrigger = injectedActive && state != 3 && state != 4 && state != 5 && state != 6 && state != 14;
             if (_padRecoverNowBtn.Enabled != canTrigger) _padRecoverNowBtn.Enabled = canTrigger;
+
+            int kind = ReadRegInt("PadRecoverKind", 0);
+            bool ds = kind == 2;
+            bool xbox = kind == 1;
 
             if (!gamepadActive)
             {
@@ -1123,26 +1187,65 @@ namespace PetitPlanetTool
             {
                 case 0:
                     if (!_padRecoverEnabled) SetPadRecoverStatus("自动恢复已关闭，可点「立即恢复」", TextSub);
-                    else SetPadRecoverStatus("等待游戏识别手柄并开始计时…", TextSub);
+                    else if (_padRecoverTarget == 2) SetPadRecoverStatus("等待游戏识别 DS5 实体设备（实验）…", TextSub);
+                    else if (_padRecoverTarget == 1) SetPadRecoverStatus("等待游戏识别 Xbox 手柄并开始计时…", TextSub);
+                    else SetPadRecoverStatus("等待游戏识别实体手柄并开始计时…", TextSub);
                     break;
                 case 1:
                     if (!_padRecoverEnabled) { SetPadRecoverStatus("自动恢复已关闭，可点「立即恢复」", TextSub); break; }
                     double elapsed = _padRecoverDelayStartUtc == DateTime.MinValue ? 0 : (DateTime.UtcNow - _padRecoverDelayStartUtc).TotalSeconds;
                     int remain = Math.Max(0, (int)Math.Ceiling(_padRecoverDelay - elapsed));
-                    if (remain > 0) SetPadRecoverStatus($"手柄已连接，约 {remain} 秒后推左摇杆触发", Accent);
-                    else SetPadRecoverStatus("等待即将结束，推一下左摇杆即可恢复", Accent);
+                    if (remain > 0)
+                    {
+                        if (ds) SetPadRecoverStatus($"DS5（实验）已连接，约 {remain} 秒后推左摇杆触发", Accent);
+                        else if (xbox) SetPadRecoverStatus($"Xbox 已连接，约 {remain} 秒后推左摇杆触发", Accent);
+                        else SetPadRecoverStatus($"手柄已连接，约 {remain} 秒后推左摇杆触发", Accent);
+                    }
+                    else
+                    {
+                        if (ds) SetPadRecoverStatus("等待即将结束，推一下 DS5 左摇杆即可开始试验", Accent);
+                        else SetPadRecoverStatus("等待即将结束，推一下左摇杆即可恢复", Accent);
+                    }
                     break;
                 case 2:
                     if (!_padRecoverEnabled) SetPadRecoverStatus("自动恢复已关闭，可点「立即恢复」", TextSub);
+                    else if (ds) SetPadRecoverStatus("等待已到：推 DS5 左摇杆开始试验（或点立即恢复）", Accent);
                     else SetPadRecoverStatus("等待已到：推一下左摇杆即可恢复（或点立即恢复）", Accent);
                     break;
-                case 3: SetPadRecoverStatus("已启用被停用的设备，等待游戏切换到手柄模式…", Accent); break;
-                case 4: SetPadRecoverStatus("已恢复，游戏当前为手柄模式", Green); break;
+                case 3:
+                    if (ds) SetPadRecoverStatus("已调用 EnableDevice，等待游戏选用 DS5…", Accent);
+                    else SetPadRecoverStatus("已启用被停用的设备，等待游戏切换到手柄模式…", Accent);
+                    break;
+                case 4:
+                    if (ds) SetPadRecoverStatus("已切到手柄模式；请推摇杆/按键确认 DS5 输入是否生效", Accent);
+                    else SetPadRecoverStatus("已恢复，游戏当前为手柄模式", Green);
+                    break;
+                case 5:
+                    SetPadRecoverStatus("手动恢复已排队：切回并保持游戏窗口在前台，稳定后自动执行…", Accent);
+                    break;
+                case 6:
+                    SetPadRecoverStatus("DS5 停用位尚未清掉：保持游戏在前台，正在自动重试…", Accent);
+                    break;
                 case 10: SetPadRecoverStatus("未匹配到当前游戏版本的输入接口，未修改设备", Red); break;
-                case 11: SetPadRecoverStatus("没有可恢复的唯一 Xbox 手柄（可能已启用或有其他手柄）", Red); break;
-                case 12: SetPadRecoverStatus("恢复失败，请打开运行日志查看详情", Red); break;
-                case 13: SetPadRecoverStatus("没检测到 XInput 手柄（DualSense 不走此恢复）", Red); break;
-                case 14: SetPadRecoverStatus("设备本来就已启用，无需恢复", Green); break;
+                case 11:
+                    if (ds) SetPadRecoverStatus("没有可试验的唯一实体 DS5（查看运行日志 [DS5诊断]）", Red);
+                    else if (xbox) SetPadRecoverStatus("没有可恢复的唯一实体 Xbox 手柄（可能已启用或有多个）", Red);
+                    else SetPadRecoverStatus("没有唯一可处理的实体手柄（请查看诊断日志）", Red);
+                    break;
+                case 12:
+                    if (ds) SetPadRecoverStatus("DS5 试验未成功清掉停用位，请查看运行日志 [DS5诊断]", Red);
+                    else SetPadRecoverStatus("恢复失败，请打开运行日志查看详情", Red);
+                    break;
+                case 13:
+                    if (_padRecoverTarget == 2) SetPadRecoverStatus("未找到实体 DS5 设备（确认已连接且游戏已识别）", Red);
+                    else if (_padRecoverTarget == 1) SetPadRecoverStatus("没检测到 XInput 手柄（确认已连接并被游戏识别）", Red);
+                    else SetPadRecoverStatus("没检测到可恢复的实体手柄", Red);
+                    break;
+                case 14:
+                    if (ds) SetPadRecoverStatus("DS5 本来就是启用状态；若输入不通请查看诊断日志", Accent);
+                    else SetPadRecoverStatus("设备本来就已启用，无需恢复", Green);
+                    break;
+                case 15: SetPadRecoverStatus("检测到多个实体手柄：请在目标里指定 Xbox 或 DualSense", Accent); break;
                 default: SetPadRecoverStatus("恢复状态未知（" + state + "）", TextSub); break;
             }
         }
@@ -1159,7 +1262,7 @@ namespace PetitPlanetTool
                 using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
                 key?.SetValue("PadRecoverManual", 1);
                 _padRecoverNowBtn.Enabled = false;
-                SetPadRecoverStatus("已发送手动恢复指令，等待游戏主线程执行…", Accent);
+                SetPadRecoverStatus("已发送手动恢复指令，请切回并保持游戏在前台…", Accent);
             }
             catch
             {
@@ -1811,6 +1914,8 @@ namespace PetitPlanetTool
                 else _padRecoverEnabled = true;
                 if (key?.GetValue("PadRecoverDelaySec") is int prd) _padRecoverDelay = Math.Clamp(prd, 0, 180);
                 else _padRecoverDelay = 30;
+                if (key?.GetValue("PadRecoverTarget") is int prt && prt >= 0 && prt <= 2) _padRecoverTarget = prt;
+                else _padRecoverTarget = 0;
             }
             catch { }
             // 启动时清除 Shutdown 标志（避免上次关闭残留导致 DLL 一注入就卸载）
@@ -1921,6 +2026,7 @@ namespace PetitPlanetTool
                 MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
             _restoringConfig = true;
+            _padRecoverUiSyncing = true;
             try
             {
                 _fpsEnabled = false;
@@ -1942,6 +2048,8 @@ namespace PetitPlanetTool
                 _padRecoverDelay = 30;
                 _padRecoverSlider.Value = 30;
                 _padRecoverDelayValue.Text = PadRecoverDelayText(30);
+                _padRecoverTarget = 0;
+                _padRecoverTargetAuto.Checked = true;
                 _padRecoverLastState = -2;
                 _padRecoverDelayStartUtc = DateTime.MinValue;
 
@@ -1965,7 +2073,7 @@ namespace PetitPlanetTool
                 _cursorStick = 0;
                 _dsNoCursor = false;
             }
-            finally { _restoringConfig = false; }
+            finally { _restoringConfig = false; _padRecoverUiSyncing = false; }
 
             SaveFps();
             SaveBackgroundFps();
@@ -1980,6 +2088,7 @@ namespace PetitPlanetTool
             SaveDsEnhanced();
             SavePadRecoverEnabled(_padRecoverEnabled);
             SavePadRecoverDelay(_padRecoverDelay);
+            SavePadRecoverTarget(_padRecoverTarget);
             SaveCursorButton();
             SaveClickButton();
             SaveWheelMode();

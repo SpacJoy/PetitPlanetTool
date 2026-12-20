@@ -906,17 +906,23 @@ static int read_reg(const char* name) {
 }
 
 // ============================================================================
-// 启动后恢复被 Unity InputSystem 停用的 XInput 手柄
+// 启动后恢复被 Unity InputSystem 停用的实体手柄（Xbox 已验证；DS5 为实验）
 // ============================================================================
-// 目标游戏启动时会把 Unity InputSystem 里的实体 XInputControllerWindows 置为停用，
-// 只切 CsInputManagerUtil 控制模式并不会重新启用它。这里按 PetitPad 1.9.15 的链路：
-//   1. 从 Gamepad.current / Gamepad.all 的静态字段拿到游戏内全部手柄对象；
-//   2. 找出唯一的 XInputControllerWindows 实例，确认 flags(offset 0x160) 的 0x20 停用位；
-//   3. 在游戏主线程（本 DLL 的窗口定时器回调）通过 runtime_invoke 调一次
-//      InputSystem.EnableDevice(device)，只让 Unity 清标志，不写字段、不操作 Windows 设备。
-// 自动路径：注入后首次读到 XInput -> 等 PadRecoverDelaySec 秒 -> 左摇杆 |LX|+|LY| 连续 3 次 > 22000。
-// 手动路径：工具箱写 PadRecoverManual=1 -> 跳过等待和推杆判定，立即尝试一次。
-// 状态写回 PadRecoverState 供界面显示，0=空闲等待手柄。
+// 目标游戏启动时会把 Unity InputSystem 里的实体手柄置为停用，只切 CsInputManagerUtil
+// 控制模式并不会重新启用它。这里复用已验证的 PetitPad 1.9.15 链路：
+//   1. 从 Gamepad.get_current / get_all 的 AOT 访问器解析静态字段，枚举全部手柄对象；
+//   2. Xbox 找唯一的 XInputControllerWindows，DS5 按类名含 DualSense/DualShock 找唯一的实体设备；
+//   3. 确认 InputDevice.flags(offset 0x160) 有 0x20 停用位后，在游戏主线程（本 DLL 的窗口
+//      定时器回调）通过 runtime_invoke 调一次 InputSystem.EnableDevice(选中对象)，
+//      只让 Unity 清标志，不写 flags、类型或 current，不操作 Windows 设备。
+// 自动路径：找到目标并确认 HID/XInput 在线 -> 等 PadRecoverDelaySec 秒 -> 目标左摇杆
+//          |LX|+|LY| 连续 3 次 > 22000。DS5 读数来自自身 HID 报告，不依赖 XInput 或游戏侧读数。
+// 手动路径：PadRecoverManual=1 -> 跳过等待和推杆判定；要求系统实际前台窗口是本游戏且连续稳定
+//          RV_FOREGROUND_SETTLE_MS 才开始调用，避免刚切回、Unity 还没稳定时调用无效。
+// DS5 重试：EnableDevice 返回后停用位仍在，就保持前台每 RV_DS5_RETRY_DELAY_MS 重试，
+//          最多 RV_DS5_MAX_RETRIES 次；期间离开前台则手动继续排队、自动取消本轮重试。
+// 诊断：每次设备列表或 flags 变化写 [DS5诊断]；PadRecoverKind 写回当前目标供界面区分。
+// PadRecoverTarget：0=自动，1=只选 Xbox，2=只选 DS5（实验）。
 
 #define RV_STATE_IDLE 0
 #define RV_STATE_WAIT_DELAY 1
@@ -928,12 +934,23 @@ static int read_reg(const char* name) {
 #define RV_STATE_FAILED 12
 #define RV_STATE_NO_PAD 13
 #define RV_STATE_ALREADY 14
+#define RV_STATE_AMBIGUOUS 15
+#define RV_STATE_WAIT_FOCUS 5
+#define RV_STATE_RETRY 6
+
+#define RV_KIND_NONE 0
+#define RV_KIND_XINPUT 1
+#define RV_KIND_DUALSENSE 2
+#define RV_MAX_DEVICES 32
 
 #define RV_STICK_THRESHOLD 22000
 #define RV_STICK_STREAK 3
 #define RV_FLAG_DISABLED 0x20
 #define RV_FLAG_DISABLED_MASK 0x1a0
 #define RV_DEVICE_FLAGS_OFFSET 0x160
+#define RV_FOREGROUND_SETTLE_MS 350  // 实际回到前台并稳定这么久才允许调用 EnableDevice
+#define RV_DS5_RETRY_DELAY_MS 250    // DS5 停用位未清掉时的重试间隔
+#define RV_DS5_MAX_RETRIES 4         // 首次尝试后最多再重试 4 次
 
 typedef struct {
     void* cls_xinput;          // XInputControllerWindows 的 Il2CppClass*
@@ -956,15 +973,23 @@ static int g_rv_cfg_valid = 0;
 static DWORD g_rv_cfg_tick = 0;
 static int g_rv_cfg_auto = 1;
 static int g_rv_cfg_delay_sec = 30;
+static int g_rv_cfg_target = 0; // 0=自动选择，1=指定 Xbox，2=指定 DualSense（实验）
 
 static int g_rv_state = -1;
+static int g_rv_kind = RV_KIND_NONE; // 当前倒计时/恢复目标：XInput 或实体 DualSense
 static DWORD g_rv_mask = 0;
 static DWORD g_rv_first_tick = 0;
 static int g_rv_auto_attempted = 0;
 static int g_rv_success = 0;
-static int g_rv_stick_slot = -1;
+static int g_rv_stick_slot = -1;     // XInput 用 0..3，DualSense 用 4
 static int g_rv_stick_streak = 0;
 static DWORD g_rv_confirm_tick = 0;
+static int g_rv_manual_queued = 0;
+static DWORD g_rv_fg_since = 0;      // 实际前台连续持有的起点（GetTickCount）
+static int g_rv_retry_left = -1;     // DS5 剩余重试次数；-1=当前没有重试计划
+static DWORD g_rv_retry_next = 0;    // 下一次 DS5 重试的 GetTickCount
+static DWORD g_rv_last_snapshot_tick = 0;
+static int g_rv_last_snapshot_hash = 0;
 
 static int read_reg_default(const char* name, int def) {
     HKEY key = NULL;
@@ -991,6 +1016,12 @@ static void rv_set_state(int state) {
     write_reg_dword("PadRecoverState", (DWORD)state);
 }
 
+static void rv_set_kind(int kind) {
+    if (g_rv_kind == kind) return;
+    g_rv_kind = kind;
+    write_reg_dword("PadRecoverKind", (DWORD)kind);
+}
+
 static void rv_clear_session(void) {
     write_reg_dword("PadRecoverManual", 0);
     g_rv_mask = 0;
@@ -999,7 +1030,30 @@ static void rv_clear_session(void) {
     g_rv_success = 0;
     g_rv_stick_slot = -1;
     g_rv_stick_streak = 0;
+    g_rv_manual_queued = 0;
+    g_rv_retry_left = -1;
+    g_rv_retry_next = 0;
+    rv_set_kind(RV_KIND_NONE);
     rv_set_state(RV_STATE_IDLE);
+}
+
+// 以系统实际前台窗口为准：只看消息里的 g_focused 会在快速切窗时误判。
+static int rv_game_is_foreground(void) {
+    if (!g_hwnd || !IsWindow(g_hwnd)) return 0;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return 0;
+    if (fg == g_hwnd) return 1;
+    return GetAncestor(fg, GA_ROOT) == g_hwnd;
+}
+
+static DWORD rv_foreground_stable_ms(DWORD now) {
+    if (!rv_game_is_foreground()) {
+        g_rv_fg_since = 0;
+        return 0;
+    }
+    if (!g_rv_fg_since) g_rv_fg_since = now;
+    if (!g_rv_fg_since) return 0;
+    return (DWORD)(now - g_rv_fg_since);
 }
 
 static int rv_mem_ok(const void* p, size_t n) {
@@ -1253,6 +1307,166 @@ static int rv_scan_metadata(void) {
     return 1;
 }
 
+typedef struct {
+    void* obj;
+    void* cls;
+    const char* name;
+    DWORD flags;
+    int is_current;
+    int is_xinput;
+    int is_virtual;
+    int is_dualsense;
+} rv_device;
+
+typedef struct {
+    rv_device items[RV_MAX_DEVICES];
+    int count;
+    int valid;
+    void* current;
+} rv_device_list;
+
+static char rv_ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+static int rv_name_contains(const char* name, const char* needle) {
+    if (!name || !needle || !*needle) return 0;
+    for (const char* p = name; *p; p++) {
+        const char* a = p;
+        const char* b = needle;
+        while (*a && *b && rv_ascii_lower(*a) == rv_ascii_lower(*b)) { a++; b++; }
+        if (!*b) return 1;
+    }
+    return 0;
+}
+
+// 只按 Unity 公开的 DualShock/DualSense 设备类名识别 DS 实体，不靠数组下标猜。
+static int rv_is_dualsense_name(const char* name) {
+    return rv_name_contains(name, "DualSense") || rv_name_contains(name, "DualShock");
+}
+
+static const char* rv_obj_class_name(void* obj) {
+    if (!obj || !rv_mem_ok(obj, sizeof(void*))) return NULL;
+    void* cls = *(void**)obj;
+    if (!cls || !rv_mem_ok(cls, 8)) return NULL;
+    fn1c cgn = (fn1c)g_table[IDX_CLASS_GET_NAME];
+    return cgn ? cgn(cls) : NULL;
+}
+
+static int rv_collect_devices(rv_device_list* out) {
+    ZeroMemory(out, sizeof(*out));
+    if (!g_rv_ready) return 0;
+    out->current = *(void**)g_rv.addr_current;
+    void* arr = *(void**)g_rv.addr_all;
+    int cnt = *(int*)g_rv.addr_count;
+    if (cnt < 0 || cnt > RV_MAX_DEVICES) return 0;
+    out->count = cnt;
+    if (cnt == 0) return 1;
+    if (!arr || !rv_mem_ok(arr, 0x20 + (size_t)cnt * 8)) return 0;
+    size_t cap = *(size_t*)((unsigned char*)arr + 0x18);
+    if (cap < (size_t)cnt) return 0;
+
+    for (int i = 0; i < cnt; i++) {
+        void* obj = *(void**)((unsigned char*)arr + 0x20 + (size_t)i * 8);
+        if (!obj || !rv_mem_ok(obj, RV_DEVICE_FLAGS_OFFSET + 4)) continue;
+        void* cls = *(void**)obj;
+        const char* nm = rv_obj_class_name(obj);
+        if (!nm) nm = "<unknown>";
+        rv_device* d = &out->items[out->valid++];
+        d->obj = obj;
+        d->cls = cls;
+        d->name = nm;
+        d->flags = *(volatile DWORD*)((unsigned char*)obj + RV_DEVICE_FLAGS_OFFSET);
+        d->is_current = (obj == out->current);
+        d->is_xinput = (cls == g_rv.cls_xinput);
+        d->is_virtual = (cls == g_rv.cls_virtual);
+        d->is_dualsense = !d->is_xinput && !d->is_virtual && rv_is_dualsense_name(nm);
+    }
+    return 1;
+}
+
+// 返回 RV_KIND_XINPUT / RV_KIND_DUALSENSE；0=无可用目标；-1=有多个候选需要用户指定。
+static int rv_pick_kind(const rv_device_list* list) {
+    int xcount = 0, dcount = 0;
+    int xoff = 0, doff = 0;
+    int current_physical = 0;
+    for (int i = 0; i < list->valid; i++) {
+        const rv_device* d = &list->items[i];
+        if (d->is_xinput) {
+            xcount++;
+            if (d->flags & RV_FLAG_DISABLED) xoff++;
+            if (d->is_current) current_physical = RV_KIND_XINPUT;
+        } else if (d->is_dualsense) {
+            dcount++;
+            if (d->flags & RV_FLAG_DISABLED) doff++;
+            if (d->is_current) current_physical = RV_KIND_DUALSENSE;
+        }
+    }
+
+    if (g_rv_cfg_target == RV_KIND_XINPUT) {
+        if (xcount == 0) return RV_KIND_NONE;
+        return xcount == 1 ? RV_KIND_XINPUT : -1;
+    }
+    if (g_rv_cfg_target == RV_KIND_DUALSENSE) {
+        if (dcount == 0) return RV_KIND_NONE;
+        return dcount == 1 ? RV_KIND_DUALSENSE : -1;
+    }
+
+    if (current_physical == RV_KIND_XINPUT) return xcount == 1 ? RV_KIND_XINPUT : -1;
+    if (current_physical == RV_KIND_DUALSENSE) return dcount == 1 ? RV_KIND_DUALSENSE : -1;
+
+    if (xcount == 0 && dcount == 0) return RV_KIND_NONE;
+    if (xcount == 1 && dcount == 0) return RV_KIND_XINPUT;
+    if (dcount == 1 && xcount == 0) return RV_KIND_DUALSENSE;
+    if (xcount == 1 && dcount == 1) {
+        if (xoff == 1 && doff == 0) return RV_KIND_XINPUT;
+        if (doff == 1 && xoff == 0) return RV_KIND_DUALSENSE;
+    }
+    return -1;
+}
+
+static unsigned rv_hash_devices(const rv_device_list* list) {
+    unsigned h = 2166136261u;
+    unsigned long long v = (unsigned long long)(size_t)list->current;
+    for (int i = 0; i < 8; i++) { h = (h ^ (unsigned)(v & 0xff)) * 16777619u; v >>= 8; }
+    for (int i = 0; i < list->valid; i++) {
+        const rv_device* d = &list->items[i];
+        v = (unsigned long long)(size_t)d->obj;
+        for (int k = 0; k < 8; k++) { h = (h ^ (unsigned)(v & 0xff)) * 16777619u; v >>= 8; }
+        v = (unsigned long long)d->flags;
+        for (int k = 0; k < 4; k++) { h = (h ^ (unsigned)(v & 0xff)) * 16777619u; v >>= 8; }
+    }
+    return h;
+}
+
+static void rv_log_devices(const char* tag, const rv_device_list* list) {
+    const char* cur_name = rv_obj_class_name(list->current);
+    log_line("[DS5诊断] %s：Gamepad.all=%d 可读=%d current=%p class=%s",
+        tag, list->count, list->valid, list->current, cur_name ? cur_name : "<null>");
+    for (int i = 0; i < list->valid; i++) {
+        const rv_device* d = &list->items[i];
+        log_line("[DS5诊断]   #%d ptr=%p class=%s flags=%08X 停用相关位=%08X current=%d xinput=%d virtual=%d ds=%d",
+            i, d->obj, d->name, d->flags, d->flags & RV_FLAG_DISABLED_MASK,
+            d->is_current, d->is_xinput, d->is_virtual, d->is_dualsense);
+    }
+}
+
+static void rv_diag_snapshot(const char* tag, int force) {
+    if (!g_rv_ready) return;
+    DWORD now = GetTickCount();
+    if (!force && g_rv_last_snapshot_tick && (DWORD)(now - g_rv_last_snapshot_tick) < 1000) return;
+    rv_device_list list;
+    if (!rv_collect_devices(&list)) {
+        if (force) log_line("[DS5诊断] %s：读取 Gamepad.all 失败", tag);
+        return;
+    }
+    g_rv_last_snapshot_tick = now;
+    unsigned h = rv_hash_devices(&list);
+    if (!force && g_rv_last_snapshot_hash == (int)h) return;
+    g_rv_last_snapshot_hash = (int)h;
+    rv_log_devices(tag, &list);
+}
+
 static int rv_ensure(DWORD now, int force) {
     if (g_rv_ready) return 1;
     if (force) {
@@ -1266,19 +1480,16 @@ static int rv_ensure(DWORD now, int force) {
     g_rv_tries++;
     if (rv_scan_metadata()) {
         g_rv_fail_logged = 0;
-        void* cur = *(void**)g_rv.addr_current;
-        void* arr = *(void**)g_rv.addr_all;
-        int cnt = *(int*)g_rv.addr_count;
-        log_line("[设备恢复] 元数据签名校验通过：Gamepad.all count=%d current=%p（只处理唯一的实体 XInput）", cnt, cur);
-        if (arr && cnt > 0 && cnt <= 32 && rv_mem_ok(arr, 0x20 + (size_t)cnt * 8)) {
-            for (int i = 0; i < cnt; i++) {
-                void* obj = *(void**)((unsigned char*)arr + 0x20 + (size_t)i * 8);
-                if (!rv_mem_ok(obj, RV_DEVICE_FLAGS_OFFSET + 4)) continue;
-                if (*(void**)obj != g_rv.cls_xinput) continue;
-                DWORD fl = *(DWORD*)((unsigned char*)obj + RV_DEVICE_FLAGS_OFFSET);
-                log_line("[设备恢复] 实体 XInput index=%d ptr=%p flags=%08X%s", i, obj, fl,
-                    (fl & RV_FLAG_DISABLED) ? "（当前被停用）" : "");
-            }
+        g_rv_last_snapshot_tick = 0;
+        g_rv_last_snapshot_hash = 0;
+        rv_device_list list;
+        int ok = rv_collect_devices(&list);
+        log_line("[设备恢复] 元数据签名校验通过：Gamepad.all=%d 可读=%d current=%p（Xbox 取唯一实体 XInput，DS5 取唯一实体 DualSense）",
+            *(int*)g_rv.addr_count, ok ? list.valid : -1, *(void**)g_rv.addr_current);
+        if (ok) {
+            g_rv_last_snapshot_hash = (int)rv_hash_devices(&list);
+            g_rv_last_snapshot_tick = GetTickCount();
+            rv_log_devices("元数据就绪时的设备快照", &list);
         }
         return 1;
     }
@@ -1300,85 +1511,116 @@ static int rv_ensure(DWORD now, int force) {
 static void rv_refresh_cfg(DWORD now) {
     if (g_rv_cfg_valid && (DWORD)(now - g_rv_cfg_tick) < 250) return;
     g_rv_cfg_tick = now;
+    int had_valid = g_rv_cfg_valid;
     g_rv_cfg_valid = 1;
     g_rv_cfg_auto = read_reg_default("PadRecoverEnabled", 1) != 0;
     int d = read_reg_default("PadRecoverDelaySec", 30);
     if (d < 0) d = 0;
     if (d > 3600) d = 3600;
     g_rv_cfg_delay_sec = d;
-}
-
-static int rv_snapshot(void** sole_out, void** current_out, int* reg_out, int* count_out) {
-    if (!g_rv_ready) return 0;
-    void* arr = *(void**)g_rv.addr_all;
-    int cnt = *(int*)g_rv.addr_count;
-    void* cur = *(void**)g_rv.addr_current;
-    if (cnt < 0 || cnt > 32) return 0;
-    void* sole = NULL;
-    int reg = 0;
-    if (arr) {
-        if (!rv_mem_ok(arr, 0x20 + (size_t)cnt * 8)) return 0;
-        size_t cap = *(size_t*)((unsigned char*)arr + 0x18);
-        if (cap < (size_t)cnt) return 0;
-        for (int i = 0; i < cnt; i++) {
-            void* obj = *(void**)((unsigned char*)arr + 0x20 + (size_t)i * 8);
-            if (!rv_mem_ok(obj, RV_DEVICE_FLAGS_OFFSET + 4)) continue;
-            if (*(void**)obj == g_rv.cls_xinput) {
-                sole = obj;
-                reg++;
-            }
-        }
+    int t = read_reg_default("PadRecoverTarget", 0);
+    if (t < 0 || t > 2) t = 0;
+    if (had_valid && t != g_rv_cfg_target) {
+        rv_clear_session();
+        g_rv_last_snapshot_tick = 0;
+        g_rv_last_snapshot_hash = 0;
+        log_line("[设备恢复] 目标切换为 %s（%s）", t == 1 ? "Xbox" : (t == 2 ? "DS5 实验" : "自动"),
+            t == 1 ? "只处理实体 XInput" : (t == 2 ? "只处理实体 DualSense/DualShock" : "优先当前实体手柄"));
     }
-    *sole_out = sole;
-    *current_out = cur;
-    *reg_out = reg;
-    *count_out = cnt;
-    return 1;
+    g_rv_cfg_target = t;
 }
 
-static void rv_attempt(int manual, DWORD now) {
+static const char* rv_kind_label(int kind) {
+    if (kind == RV_KIND_XINPUT) return "Xbox/XInput";
+    if (kind == RV_KIND_DUALSENSE) return "DS5/DualSense";
+    return "未指定";
+}
+
+// 返回：1=成功或本来就是干净启用状态；2=EnableDevice 调用后停用位仍未清掉（仅 DS5 重试）；0=本次未完成且不重试。
+static int rv_attempt(int manual, DWORD now) {
     if (!rv_ensure(now, 1)) {
         log_line("[设备恢复] %s：输入设备元数据未就绪或签名不匹配，未执行", manual ? "手动触发" : "自动触发");
         rv_set_state(RV_STATE_UNSUPPORTED);
-        return;
+        return 0;
     }
 
-    void* sole = NULL;
-    void* cur = NULL;
-    int reg = 0, cnt = 0;
-    if (!rv_snapshot(&sole, &cur, &reg, &cnt)) {
+    rv_device_list list;
+    if (!rv_collect_devices(&list)) {
         log_line("[设备恢复] 读取 Gamepad.all 失败，本次未修改设备");
         rv_set_state(RV_STATE_NO_DEVICE);
-        return;
+        return 0;
     }
-    if (reg != 1) {
-        log_line("[设备恢复] 未执行：实体 XInputControllerWindows 数量=%d（Gamepad.all 总数=%d），只处理唯一一个", reg, cnt);
+    rv_log_devices(manual ? "手动恢复前快照" : "自动恢复前快照", &list);
+    g_rv_last_snapshot_tick = now;
+    g_rv_last_snapshot_hash = (int)rv_hash_devices(&list);
+
+    int picked = rv_pick_kind(&list);
+    if (picked < 0) {
+        log_line("[设备恢复] 未执行：有多个实体手柄候选，请在界面指定 Xbox 或 DualSense 目标");
+        rv_set_kind(RV_KIND_NONE);
+        rv_set_state(RV_STATE_AMBIGUOUS);
+        return 0;
+    }
+    if (picked == RV_KIND_NONE) {
+        rv_set_kind(RV_KIND_NONE);
+        log_line("[设备恢复] 未执行：游戏内没有可试验的实体 %s（Gamepad.all 总数=%d，current=%p）",
+            g_rv_cfg_target == RV_KIND_DUALSENSE ? "DS5/DualSense" : (g_rv_cfg_target == RV_KIND_XINPUT ? "Xbox/XInput" : "手柄"),
+            list.count, list.current);
         rv_set_state(RV_STATE_NO_DEVICE);
-        return;
+        return 0;
     }
+
+    rv_set_kind(picked);
+    void* sole = NULL;
+    int reg = 0;
+    for (int i = 0; i < list.valid; i++) {
+        rv_device* d = &list.items[i];
+        if ((picked == RV_KIND_XINPUT && d->is_xinput) || (picked == RV_KIND_DUALSENSE && d->is_dualsense)) {
+            sole = d->obj;
+            reg++;
+        }
+    }
+    if (reg != 1 || !sole) {
+        log_line("[设备恢复] 未执行：%s 实体数量=%d，只处理唯一一个", rv_kind_label(picked), reg);
+        rv_set_state(RV_STATE_AMBIGUOUS);
+        return 0;
+    }
+
+    void* cur = list.current;
     int is_virtual = (cur && rv_mem_ok(cur, sizeof(void*)) && *(void**)cur == g_rv.cls_virtual);
-    if (!is_virtual && cur != sole) {
+    if (picked == RV_KIND_XINPUT && !is_virtual && cur != sole) {
         log_line("[设备恢复] 未执行：当前手柄不是这个实体 XInput（current=%p virtual=%d），等待游戏指向它或虚拟手柄", cur, is_virtual);
         rv_set_state(RV_STATE_NO_DEVICE);
-        return;
+        return 0;
+    }
+    if (picked == RV_KIND_DUALSENSE) {
+        const char* cur_name = rv_obj_class_name(cur);
+        if (cur != sole) {
+            log_line("[设备恢复] DS5 试验：current=%p(%s) virtual=%d，目标实体 DS5=%p；按选定目标继续",
+                cur, cur_name ? cur_name : "<null>", is_virtual, sole);
+        }
+        if (ds_enhanced) {
+            log_line("[设备恢复] DS5 提醒：DualSense 停在 0x31 蓝牙增强报告，游戏可能不读取这种报告；失败时可关增强后重连");
+        }
     }
 
     DWORD before = *(volatile DWORD*)((unsigned char*)sole + RV_DEVICE_FLAGS_OFFSET);
     if (!(before & RV_FLAG_DISABLED)) {
         if ((before & RV_FLAG_DISABLED_MASK) == 0) {
-            log_line("[设备恢复] %p flags=%08X 没有停用位，设备已启用，无需恢复", sole, before);
+            log_line("[设备恢复] %s %p flags=%08X 没有停用位，设备已启用，不重复调用 EnableDevice", rv_kind_label(picked), sole, before);
             g_rv_success = 1;
             g_rv_auto_attempted = 1;
             rv_set_state(RV_STATE_ALREADY);
+            return 1;
         } else {
-            log_line("[设备恢复] %p flags=%08X 不是已知的可恢复停用状态（缺 0x20 位），未修改", sole, before);
+            log_line("[设备恢复] %s %p flags=%08X 有停用相关位但缺 0x20，不是已知可恢复状态，未修改", rv_kind_label(picked), sole, before);
             rv_set_state(RV_STATE_NO_DEVICE);
         }
-        return;
+        return 0;
     }
 
-    log_line("[设备恢复] %s：对设备 %p（flags=%08X）在游戏主线程调用 InputSystem.EnableDevice 一次",
-        manual ? "手动触发" : "自动触发", sole, before);
+    log_line("[设备恢复] %s：对 %s 设备 %p（flags=%08X）在游戏主线程调用 InputSystem.EnableDevice 一次",
+        manual ? "手动触发" : "自动触发", rv_kind_label(picked), sole, before);
     void* params[1];
     params[0] = sole;
     void* exc = NULL;
@@ -1387,30 +1629,72 @@ static void rv_attempt(int manual, DWORD now) {
     if (exc) {
         log_line("[设备恢复] EnableDevice 抛出托管异常 %p，本次停止，不重试自动路径", exc);
         rv_set_state(RV_STATE_FAILED);
-        return;
+        return 0;
     }
     DWORD after = *(volatile DWORD*)((unsigned char*)sole + RV_DEVICE_FLAGS_OFFSET);
     int clean = ((after & RV_FLAG_DISABLED_MASK) == 0);
-    log_line("[设备恢复] EnableDevice 返回：flags=%08X -> %08X，已恢复=%d", before, after, clean);
+    log_line("[设备恢复] EnableDevice 返回（%s）：flags=%08X -> %08X，停用位干净=%d", rv_kind_label(picked), before, after, clean);
     if (!clean) {
         rv_set_state(RV_STATE_FAILED);
-        return;
+        return 2;
     }
     g_rv_success = 1;
     g_rv_auto_attempted = 1;
     g_rv_confirm_tick = now;
     g_current_mode = -1; // 让正常自动切换流程重新下发 ChangeControlModeByGM(2)
-    log_line("[设备恢复] 设备已启用，等待游戏自然选用；已清空模式缓存，下一帧重新下发手柄模式");
+    if (picked == RV_KIND_DUALSENSE) {
+        log_line("[设备恢复] DS5 的 enabled 标志已恢复；已清空模式缓存，等待游戏选用，输入是否可用仍需实测");
+    } else {
+        log_line("[设备恢复] 设备已启用，等待游戏自然选用；已清空模式缓存，下一帧重新下发手柄模式");
+    }
     rv_set_state(RV_STATE_ENABLED);
+    return 1;
+}
+
+static int rv_ds_stick_magnitude(int* ok) {
+    *ok = 0;
+    if (!g_ds_present || !ds_read() || !g_ds_live) return 0;
+    *ok = 1;
+    return abs((int)dsGamepad.sThumbLX) + abs((int)dsGamepad.sThumbLY);
+}
+
+static void rv_start_session(int kind, DWORD mask, DWORD now) {
+    g_rv_first_tick = now;
+    g_rv_auto_attempted = 0;
+    g_rv_success = 0;
+    g_rv_stick_slot = -1;
+    g_rv_stick_streak = 0;
+    g_rv_mask = mask;
+    rv_set_kind(kind);
+    if (kind == RV_KIND_DUALSENSE) {
+        log_line("[设备恢复] 发现实体 DS5/DualSense（HID在线=1，掩码 0x%lX）：自动试验=%s，等待 %d 秒后推 DS5 左摇杆",
+            (unsigned long)mask, g_rv_cfg_auto ? "开" : "关", g_rv_cfg_delay_sec);
+    } else {
+        log_line("[设备恢复] 发现实体 Xbox/XInput（原始槽位掩码 0x%lX，总掩码 0x%lX）：自动恢复=%s，等待 %d 秒后推左摇杆",
+            (unsigned long)(mask & 0xFu), (unsigned long)mask, g_rv_cfg_auto ? "开" : "关", g_rv_cfg_delay_sec);
+    }
+    rv_set_state(g_rv_cfg_auto ? RV_STATE_WAIT_DELAY : RV_STATE_IDLE);
+}
+
+static void rv_schedule_retry(DWORD now, int manual_origin) {
+    g_rv_retry_next = now + RV_DS5_RETRY_DELAY_MS;
+    rv_set_state(RV_STATE_RETRY);
+    log_line("[设备恢复] DS5 的停用位尚未清除（%s）：保持游戏在前台，%d ms 后自动重试（剩余 %d 次）",
+        manual_origin ? "手动恢复" : "自动恢复", RV_DS5_RETRY_DELAY_MS, g_rv_retry_left);
 }
 
 static void recover_poll(int gamepad_on) {
     DWORD now = GetTickCount();
     rv_refresh_cfg(now);
     int manual = read_reg("PadRecoverManual");
+    int fg_now = rv_game_is_foreground();
+    DWORD fg_stable = rv_foreground_stable_ms(now);
 
     if (!gamepad_on) {
-        if (g_rv_mask != 0 || g_rv_success || g_rv_auto_attempted || g_rv_state == RV_STATE_WAIT_DELAY || g_rv_state == RV_STATE_WAIT_INPUT) {
+        if (g_rv_mask != 0 || g_rv_success || g_rv_auto_attempted || g_rv_kind != RV_KIND_NONE ||
+            g_rv_manual_queued || g_rv_retry_left >= 0 || g_rv_state == RV_STATE_WAIT_DELAY || g_rv_state == RV_STATE_WAIT_INPUT ||
+            g_rv_state == RV_STATE_WAIT_FOCUS || g_rv_state == RV_STATE_RETRY ||
+            g_rv_state == RV_STATE_ENABLED || g_rv_state == RV_STATE_CONFIRMED || g_rv_state == RV_STATE_AMBIGUOUS) {
             rv_clear_session();
         } else if (read_reg("PadRecoverManual")) {
             write_reg_dword("PadRecoverManual", 0);
@@ -1418,59 +1702,167 @@ static void recover_poll(int gamepad_on) {
         if (g_rv_state < 0) rv_set_state(RV_STATE_IDLE);
         return;
     }
-    if (!g_xinput) {
-        if (manual) {
-            write_reg_dword("PadRecoverManual", 0);
-            log_line("[设备恢复] 手动触发失败：没有加载到 XInput 接口");
-            rv_set_state(RV_STATE_NO_PAD);
+
+    // 自动重试途中离开前台：取消这轮重试，回前台后允许再次推杆触发；手动恢复则继续排队等回到前台。
+    if (g_rv_retry_left >= 0 && !g_rv_manual_queued && (!g_rv_cfg_auto || !fg_now || fg_stable < RV_FOREGROUND_SETTLE_MS)) {
+        log_line("[设备恢复] DS5 %s（实际前台=%d，持续=%lums），取消本轮自动重试；回前台稳定后可再推杆触发",
+            !g_rv_cfg_auto ? "自动恢复已关闭" : "自动重试期间离开前台或前台未稳定", fg_now, fg_stable);
+        g_rv_retry_left = -1;
+        g_rv_retry_next = 0;
+        g_rv_auto_attempted = 0;
+        g_rv_stick_streak = 0;
+        rv_set_state(g_rv_cfg_auto ? RV_STATE_WAIT_INPUT : RV_STATE_IDLE);
+    }
+
+    if (!g_rv_ready && !g_rv_gave_up) rv_ensure(now, 0);
+    if (g_rv_ready) rv_diag_snapshot("设备快照变化", 0);
+
+    DWORD xmask = 0;
+    int xbest_slot = -1;
+    int xbest_mag = 0;
+    if (g_xinput) {
+        for (int slot = 0; slot < 4; slot++) {
+            XINPUT_STATE st;
+            if (g_xinput(slot, &st) != 0) continue;
+            xmask |= 1u << slot;
+            int mag = abs((int)st.Gamepad.sThumbLX) + abs((int)st.Gamepad.sThumbLY);
+            if (mag > xbest_mag) {
+                xbest_mag = mag;
+                xbest_slot = slot;
+            }
         }
+    }
+    int ds_ok = 0;
+    int dsmag = rv_ds_stick_magnitude(&ds_ok);
+    DWORD mask = xmask | (g_ds_present ? (1u << 4) : 0);
+
+    if (manual) {
+        write_reg_dword("PadRecoverManual", 0);
+        g_rv_manual_queued = 1;
+        g_rv_retry_left = -1;
+        g_rv_retry_next = 0;
+        log_line("[设备恢复] 收到手动触发（实际前台=%d，持续=%lums）：%s", fg_now, fg_stable,
+            fg_now && fg_stable >= RV_FOREGROUND_SETTLE_MS
+                ? "游戏已在前台并稳定，本次轮询执行"
+                : "已排队，请切回游戏并保持前台，稳定后才执行");
+    }
+
+    if (g_rv_manual_queued) {
+        if (!fg_now || fg_stable < RV_FOREGROUND_SETTLE_MS) {
+            g_rv_retry_left = -1;
+            g_rv_retry_next = 0;
+            rv_set_state(RV_STATE_WAIT_FOCUS);
+            return;
+        }
+        int is_retry = (g_rv_retry_left >= 0);
+        if (is_retry) {
+            if ((int)(now - g_rv_retry_next) < 0) return;
+            g_rv_retry_left--;
+            log_line("[设备恢复] DS5 手动重试 %d/%d：游戏已持续前台 %lums",
+                RV_DS5_MAX_RETRIES - g_rv_retry_left, RV_DS5_MAX_RETRIES, fg_stable);
+        } else {
+            log_line("[设备恢复] 手动恢复开始执行：实际前台=1，游戏已持续前台 %lums，跳过等待与推杆判定", fg_stable);
+        }
+        int res = rv_attempt(1, now);
+        if (g_rv_kind != RV_KIND_NONE) {
+            g_rv_mask = mask;
+            if (g_rv_first_tick == 0) g_rv_first_tick = now;
+        }
+        if (res == 1) {
+            g_rv_manual_queued = 0;
+            g_rv_retry_left = -1;
+            g_rv_retry_next = 0;
+            return;
+        }
+        if (res == 2 && g_rv_kind == RV_KIND_DUALSENSE) {
+            if (!is_retry) g_rv_retry_left = RV_DS5_MAX_RETRIES;
+            if (g_rv_retry_left > 0) {
+                rv_schedule_retry(now, 1);
+                return;
+            }
+            log_line("[设备恢复] DS5 手动恢复重试已耗尽（共 %d 次重试），本次放弃；保持游戏前台后可再点「立即恢复」", RV_DS5_MAX_RETRIES);
+        }
+        g_rv_manual_queued = 0;
+        g_rv_retry_left = -1;
+        g_rv_retry_next = 0;
         return;
     }
 
-    DWORD mask = 0;
-    int best_slot = -1;
-    int best_mag = 0;
-    for (int slot = 0; slot < 4; slot++) {
-        XINPUT_STATE st;
-        if (g_xinput(slot, &st) != 0) continue;
-        mask |= 1u << slot;
-        int mag = abs((int)st.Gamepad.sThumbLX) + abs((int)st.Gamepad.sThumbLY);
-        if (mag > best_mag) {
-            best_mag = mag;
-            best_slot = slot;
+    if (g_rv_retry_left >= 0) {
+        if ((int)(now - g_rv_retry_next) < 0) return;
+        g_rv_retry_left--;
+        log_line("[设备恢复] DS5 自动重试 %d/%d：游戏已持续前台 %lums",
+            RV_DS5_MAX_RETRIES - g_rv_retry_left, RV_DS5_MAX_RETRIES, fg_stable);
+        int res = rv_attempt(0, now);
+        if (g_rv_kind != RV_KIND_NONE) {
+            g_rv_mask = mask;
+            if (g_rv_first_tick == 0) g_rv_first_tick = now;
         }
+        if (res == 2 && g_rv_kind == RV_KIND_DUALSENSE && g_rv_retry_left > 0) {
+            rv_schedule_retry(now, 0);
+            return;
+        }
+        if (res == 2 && g_rv_kind == RV_KIND_DUALSENSE)
+            log_line("[设备恢复] DS5 自动恢复重试已耗尽（共 %d 次重试），本次放弃；可保持前台后点「立即恢复」", RV_DS5_MAX_RETRIES);
+        g_rv_retry_left = -1;
+        g_rv_retry_next = 0;
+        return;
     }
 
-    if (mask == 0) {
-        if (g_rv_mask != 0) {
-            log_line("[设备恢复] XInput 手柄已断开，清除本次会话的恢复状态");
-            g_rv_mask = 0;
-            g_rv_first_tick = 0;
-            g_rv_auto_attempted = 0;
-            g_rv_success = 0;
-            g_rv_stick_slot = -1;
-            g_rv_stick_streak = 0;
-            rv_set_state(RV_STATE_IDLE);
+    if (!g_rv_ready) {
+        if (g_rv_state < 0) rv_set_state(RV_STATE_IDLE);
+        return;
+    }
+
+    rv_device_list list;
+    if (!rv_collect_devices(&list)) {
+        log_line("[设备恢复] 读取 Gamepad.all 列表失败，本次不切换目标");
+        return;
+    }
+    int picked = rv_pick_kind(&list);
+
+    if (picked < 0) {
+        if (g_rv_mask != 0 || g_rv_kind != RV_KIND_NONE || g_rv_success || g_rv_auto_attempted) rv_clear_session();
+        rv_set_kind(RV_KIND_NONE);
+        g_rv_stick_streak = 0;
+        rv_set_state(RV_STATE_AMBIGUOUS);
+        return;
+    }
+
+    if (picked == RV_KIND_NONE) {
+        int was_kind = g_rv_kind;
+        if (was_kind != RV_KIND_NONE) {
+            log_line("[设备恢复] 目标 %s 已从游戏设备列表消失，清除本次会话", rv_kind_label(was_kind));
+        }
+        if (g_rv_mask != 0 || g_rv_kind != RV_KIND_NONE || g_rv_success || g_rv_auto_attempted ||
+            g_rv_state == RV_STATE_WAIT_DELAY || g_rv_state == RV_STATE_WAIT_INPUT ||
+            g_rv_state == RV_STATE_ENABLED || g_rv_state == RV_STATE_CONFIRMED || g_rv_state == RV_STATE_AMBIGUOUS) {
+            int keep_state = (g_rv_state >= 10) ? g_rv_state : RV_STATE_IDLE;
+            rv_clear_session();
+            if (keep_state != RV_STATE_IDLE) rv_set_state(keep_state);
         } else if (g_rv_state < 0) {
             rv_set_state(RV_STATE_IDLE);
         }
-        if (manual) {
-            write_reg_dword("PadRecoverManual", 0);
-            log_line("[设备恢复] 手动触发失败：没有检测到 XInput 手柄（DualSense 走 HID，不在此路径）");
-            rv_set_state(RV_STATE_NO_PAD);
+        return;
+    }
+
+    int target_present = (picked == RV_KIND_XINPUT) ? (xmask != 0) : (g_ds_present != 0);
+    if (!target_present) {
+        int was_kind = g_rv_kind;
+        if (was_kind != RV_KIND_NONE) {
+            if (picked == RV_KIND_DUALSENSE)
+                log_line("[设备恢复] DS5 的 HID 报告不可用或设备已断开，清除本次试验会话");
+            else
+                log_line("[设备恢复] XInput 目标已断开，清除本次会话的恢复状态");
+            rv_clear_session();
+        } else if (g_rv_state < 0) {
+            rv_set_state(RV_STATE_IDLE);
         }
         return;
     }
 
-    if (g_rv_mask == 0) {
-        g_rv_first_tick = now;
-        g_rv_auto_attempted = 0;
-        g_rv_success = 0;
-        g_rv_stick_slot = -1;
-        g_rv_stick_streak = 0;
-        log_line("[设备恢复] 发现 XInput 手柄（槽位掩码 0x%lX）：自动恢复=%s，等待 %d 秒后推左摇杆触发",
-            (unsigned long)mask, g_rv_cfg_auto ? "开" : "关", g_rv_cfg_delay_sec);
-        rv_set_state(g_rv_cfg_auto ? RV_STATE_WAIT_DELAY : RV_STATE_IDLE);
+    if (g_rv_kind != picked || (g_rv_mask == 0 && !g_rv_success && !g_rv_auto_attempted)) {
+        rv_start_session(picked, mask, now);
     }
     g_rv_mask = mask;
 
@@ -1481,7 +1873,10 @@ static void recover_poll(int gamepad_on) {
             if (g_rv_state == RV_STATE_WAIT_DELAY || g_rv_state == RV_STATE_WAIT_INPUT) rv_set_state(RV_STATE_IDLE);
         } else if (auto_ready) {
             if (g_rv_state == RV_STATE_WAIT_DELAY || g_rv_state == RV_STATE_IDLE) {
-                log_line("[设备恢复] 等待时间已到：推左摇杆（阈值 %d，连续 %d 次）或点「立即恢复」", RV_STICK_THRESHOLD, RV_STICK_STREAK);
+                if (picked == RV_KIND_DUALSENSE)
+                    log_line("[设备恢复] DS5 等待时间已到：游戏在前台推 DS5 左摇杆（阈值 %d，连续 %d 次）或点「立即恢复」", RV_STICK_THRESHOLD, RV_STICK_STREAK);
+                else
+                    log_line("[设备恢复] 等待时间已到：推左摇杆（阈值 %d，连续 %d 次）或点「立即恢复」", RV_STICK_THRESHOLD, RV_STICK_STREAK);
                 rv_set_state(RV_STATE_WAIT_INPUT);
             }
         } else if (g_rv_state == RV_STATE_WAIT_INPUT || g_rv_state == RV_STATE_IDLE) {
@@ -1489,38 +1884,54 @@ static void recover_poll(int gamepad_on) {
         }
     }
 
-    if (g_rv_cfg_auto && !g_rv_ready && !g_rv_gave_up) rv_ensure(now, 0);
-
-    if (manual) {
-        write_reg_dword("PadRecoverManual", 0);
-        log_line("[设备恢复] 收到手动触发，跳过等待与推杆判定");
-        rv_attempt(1, now);
-        return;
-    }
-
     if (g_rv_success) {
         if (g_rv_state == RV_STATE_ENABLED && g_m_getctrl && (DWORD)(now - g_rv_confirm_tick) >= 100) {
             g_rv_confirm_tick = now;
             int actual = call_static_int(g_m_getctrl);
             if (actual == MODE_GAMEPAD) {
-                log_line("[设备恢复] 确认：游戏当前控制模式已到手柄(2)");
+                if (g_rv_kind == RV_KIND_DUALSENSE)
+                    log_line("[设备恢复] DS5 试验：游戏控制模式读回手柄(2)；仅表示模式已切换，仍需实际推摇杆/按键确认输入");
+                else
+                    log_line("[设备恢复] 确认：游戏当前控制模式已到手柄(2)");
                 rv_set_state(RV_STATE_CONFIRMED);
             }
         }
         return;
     }
 
+    int trigger_slot = -1;
+    int trigger_mag = 0;
+    if (picked == RV_KIND_DUALSENSE) {
+        if (ds_ok) {
+            trigger_slot = 4;
+            trigger_mag = dsmag;
+        }
+    } else {
+        trigger_slot = xbest_slot;
+        trigger_mag = xbest_mag;
+    }
+
     if (g_rv_cfg_auto && !g_rv_auto_attempted && auto_ready) {
-        if (best_slot >= 0 && best_mag > RV_STICK_THRESHOLD) {
-            if (g_rv_stick_slot == best_slot) g_rv_stick_streak++;
+        if (picked == RV_KIND_DUALSENSE && fg_stable < RV_FOREGROUND_SETTLE_MS) {
+            g_rv_stick_streak = 0;
+        } else if (trigger_slot >= 0 && trigger_mag > RV_STICK_THRESHOLD) {
+            if (g_rv_stick_slot == trigger_slot) g_rv_stick_streak++;
             else {
-                g_rv_stick_slot = best_slot;
+                g_rv_stick_slot = trigger_slot;
                 g_rv_stick_streak = 1;
             }
             if (g_rv_stick_streak >= RV_STICK_STREAK) {
                 g_rv_auto_attempted = 1;
-                log_line("[设备恢复] 自动触发：槽位 %d 左摇杆幅度 %d（连续 %d 次超过 %d）", best_slot, best_mag, g_rv_stick_streak, RV_STICK_THRESHOLD);
-                rv_attempt(0, now);
+                if (picked == RV_KIND_DUALSENSE)
+                    log_line("[设备恢复] 自动触发（DS5 试验）：HID 左摇杆幅度 %d（连续 %d 次超过 %d，游戏已持续前台 %lums）",
+                        trigger_mag, g_rv_stick_streak, RV_STICK_THRESHOLD, fg_stable);
+                else
+                    log_line("[设备恢复] 自动触发：槽位 %d 左摇杆幅度 %d（连续 %d 次超过 %d）", trigger_slot, trigger_mag, g_rv_stick_streak, RV_STICK_THRESHOLD);
+                int res = rv_attempt(0, now);
+                if (res == 2 && g_rv_kind == RV_KIND_DUALSENSE) {
+                    g_rv_retry_left = RV_DS5_MAX_RETRIES;
+                    rv_schedule_retry(now, 0);
+                }
             }
         } else {
             g_rv_stick_streak = 0;
