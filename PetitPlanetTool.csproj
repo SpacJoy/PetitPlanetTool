@@ -25,6 +25,8 @@
 
   <ItemGroup>
     <EmbeddedResource Include="gamepad_hook.dll" LogicalName="PetitPlanetTool.gamepad_hook.dll" />
+    <!-- tmp 下的反编译参考代码不属于工程源码 -->
+    <Compile Remove="tmp\**\*.cs" />
   </ItemGroup>
 
 </Project>

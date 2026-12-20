@@ -88,6 +88,15 @@ namespace PetitPlanetTool
         private CheckBox _autoStartBox;       // 自动启动游戏复选框
         private CheckBox _autoExitBox;        // 自动退出复选框
         private CheckBox _inputDebugBox;      // 输入诊断日志复选框
+        private bool _padRecoverEnabled = true; // 启动后自动恢复被停用的 Xbox 手柄
+        private int _padRecoverDelay = 30;      // 等待多久后才接受推左摇杆触发（秒）
+        private CheckBox _padRecoverBox;
+        private NoWheelTrackBar _padRecoverSlider;
+        private Label _padRecoverDelayValue;
+        private Button _padRecoverNowBtn;
+        private Label _padRecoverStatus;
+        private int _padRecoverLastState = -2;
+        private DateTime _padRecoverDelayStartUtc = DateTime.MinValue;
         private Form _logForm;                // 独立日志窗口（默认不打开）
         private RichTextBox _logBox;          // 实时日志显示
         private System.Windows.Forms.Timer _logTimer;
@@ -221,6 +230,7 @@ namespace PetitPlanetTool
                     _hideUI.Restore();   // 隐藏界面还原
                     using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
                     key?.SetValue("Shutdown", 1);
+                    key?.SetValue("PadRecoverManual", 0);
                 }
                 catch { }
             };
@@ -440,7 +450,8 @@ namespace PetitPlanetTool
             _gamepadToggle = new ToggleSwitch { Margin = new Padding(0) };
             _gamepadToggle.CheckedChanged += (s, on) =>
             {
-                if (_restoringConfig) { _gamepadEnabled = on; return; }
+                _gamepadEnabled = on;
+                if (_restoringConfig) { return; }
                 if (on) { if (_touchToggle.Checked) _touchToggle.Checked = false; EnableGamepad(); }
                 else DisableGamepad();
             };
@@ -463,6 +474,71 @@ namespace PetitPlanetTool
             detectRow.Controls.Add(_gamepadDetect);
             detectRow.Controls.Add(btnOpenLog);
             padCard.Controls.Add(detectRow);
+
+            // 启动后恢复被 Unity InputSystem 停用的实体 Xbox 手柄；DualSense 走 HID，不在此路径
+            var recoverTitle = new Label
+            {
+                Text = "启动恢复（Xbox 手柄）", ForeColor = TextMain,
+                Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold),
+                AutoSize = true, Margin = new Padding(0, 10, 0, 0)
+            };
+            padCard.Controls.Add(recoverTitle);
+            var recoverSub = new Label
+            {
+                Text = "游戏启动时会停用 Xbox 手柄：到时间后推一下左摇杆恢复",
+                ForeColor = TextSub, AutoSize = true, Margin = new Padding(0, 2, 0, 2)
+            };
+            padCard.Controls.Add(recoverSub);
+
+            _padRecoverBox = new CheckBox
+            {
+                Text = "自动等待并恢复（关闭后仍可点「立即恢复」）",
+                ForeColor = TextMain, BackColor = Card,
+                Checked = _padRecoverEnabled, AutoSize = true, Margin = new Padding(0, 2, 0, 0)
+            };
+            _padRecoverBox.CheckedChanged += (s, e) =>
+            {
+                _padRecoverEnabled = _padRecoverBox.Checked;
+                SavePadRecoverEnabled(_padRecoverEnabled);
+                _padRecoverLastState = -2;
+                UpdatePadRecoverUi(ReadRegInt("PadRecoverState", 0));
+            };
+            padCard.Controls.Add(_padRecoverBox);
+
+            var recoverDelayRow = MakeRow();
+            recoverDelayRow.Margin = new Padding(0, 4, 0, 0);
+            recoverDelayRow.Controls.Add(new Label { Text = "等待时间：", ForeColor = TextMain, AutoSize = true, Margin = new Padding(0, 0, 8, 0) });
+            _padRecoverDelayValue = new Label { Text = PadRecoverDelayText(_padRecoverDelay), ForeColor = Accent, AutoSize = true, Margin = new Padding(0) };
+            recoverDelayRow.Controls.Add(_padRecoverDelayValue);
+            padCard.Controls.Add(recoverDelayRow);
+
+            _padRecoverSlider = new NoWheelTrackBar
+            {
+                Minimum = 0, Maximum = 180, Value = Math.Clamp(_padRecoverDelay, 0, 180),
+                SmallChange = 1, LargeChange = 5, TickStyle = TickStyle.None,
+                Size = new Size(CardW - 32, 34), BackColor = Card, Margin = new Padding(0)
+            };
+            _padRecoverSlider.ValueChanged += (s, e) =>
+            {
+                _padRecoverDelay = _padRecoverSlider.Value;
+                _padRecoverDelayValue.Text = PadRecoverDelayText(_padRecoverDelay);
+                SavePadRecoverDelay(_padRecoverDelay);
+            };
+            padCard.Controls.Add(_padRecoverSlider);
+
+            var recoverActionRow = MakeRow();
+            recoverActionRow.Margin = new Padding(0, 2, 0, 0);
+            _padRecoverNowBtn = MakeButton("立即恢复", Accent);
+            _padRecoverNowBtn.Enabled = false;
+            _padRecoverNowBtn.Click += (s, e) => TriggerPadRecoverNow();
+            recoverActionRow.Controls.Add(_padRecoverNowBtn);
+            _padRecoverStatus = new Label
+            {
+                Text = "未开启手柄模式", ForeColor = TextSub, AutoSize = true,
+                Margin = new Padding(10, 7, 0, 0)
+            };
+            recoverActionRow.Controls.Add(_padRecoverStatus);
+            padCard.Controls.Add(recoverActionRow);
 
             var mappingBtn = new Button
             {
@@ -733,6 +809,7 @@ namespace PetitPlanetTool
                 _gamepadDetect.Text = gpText;
                 _gamepadDetect.ForeColor = gpText.Contains("未检测到") ? TextSub : Green;
             }
+            UpdatePadRecoverUi(ReadRegInt("PadRecoverState", 0));
 
             _scanRan = false;
             var proc = GetGame();
@@ -953,9 +1030,141 @@ namespace PetitPlanetTool
             if (_gamepad.Inject(pid))
             {
                 _gamepadInjected = true;
+                _padRecoverLastState = -2;
+                _padRecoverDelayStartUtc = DateTime.MinValue;
+                try
+                {
+                    using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                    key?.SetValue("PadRecoverState", 0);
+                    key?.SetValue("PadRecoverManual", 0);
+                }
+                catch { }
                 return true;
             }
             return false;
+        }
+
+        private static string PadRecoverDelayText(int seconds) =>
+            seconds <= 0 ? "不等待（手柄连上即可触发）" : seconds + " 秒";
+
+        private static int ReadRegInt(string name, int fallback)
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(RegKey);
+                if (key?.GetValue(name) is int v) return v;
+            }
+            catch { }
+            return fallback;
+        }
+
+        private static void SavePadRecoverEnabled(bool on)
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("PadRecoverEnabled", on ? 1 : 0);
+            }
+            catch { }
+        }
+
+        private static void SavePadRecoverDelay(int seconds)
+        {
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("PadRecoverDelaySec", seconds);
+            }
+            catch { }
+        }
+
+        private void SetPadRecoverStatus(string text, Color color)
+        {
+            if (_padRecoverStatus.Text != text) _padRecoverStatus.Text = text;
+            if (_padRecoverStatus.ForeColor != color) _padRecoverStatus.ForeColor = color;
+        }
+
+        // PadRecoverState 由 DLL 写入：0 空闲/等手柄，1 倒计时，2 等推左摇杆，3 已启用待确认，4 已确认手柄模式，
+        // 10 接口未匹配，11 无唯一可恢复设备，12 调用失败，13 无 XInput 手柄，14 本来就已启用
+        private void UpdatePadRecoverUi(int state)
+        {
+            bool gamepadActive = _gamepadEnabled && _gamepadRequested;
+            bool injectedActive = gamepadActive && _gamepadInjected && _gameSeen;
+            bool canTrigger = injectedActive && state != 3 && state != 4 && state != 14;
+            if (_padRecoverNowBtn.Enabled != canTrigger) _padRecoverNowBtn.Enabled = canTrigger;
+
+            if (!gamepadActive)
+            {
+                _padRecoverLastState = state;
+                _padRecoverDelayStartUtc = DateTime.MinValue;
+                SetPadRecoverStatus("未开启手柄模式，恢复不生效", TextSub);
+                return;
+            }
+            if (!_gamepadInjected || !_gameSeen)
+            {
+                _padRecoverLastState = state;
+                _padRecoverDelayStartUtc = DateTime.MinValue;
+                SetPadRecoverStatus("注入游戏后开始检测手柄", TextSub);
+                return;
+            }
+
+            if (state == 1 && _padRecoverEnabled)
+            {
+                if (_padRecoverLastState != 1 || _padRecoverDelayStartUtc == DateTime.MinValue)
+                    _padRecoverDelayStartUtc = DateTime.UtcNow;
+            }
+            else
+            {
+                _padRecoverDelayStartUtc = DateTime.MinValue;
+            }
+            _padRecoverLastState = state;
+
+            switch (state)
+            {
+                case 0:
+                    if (!_padRecoverEnabled) SetPadRecoverStatus("自动恢复已关闭，可点「立即恢复」", TextSub);
+                    else SetPadRecoverStatus("等待游戏识别手柄并开始计时…", TextSub);
+                    break;
+                case 1:
+                    if (!_padRecoverEnabled) { SetPadRecoverStatus("自动恢复已关闭，可点「立即恢复」", TextSub); break; }
+                    double elapsed = _padRecoverDelayStartUtc == DateTime.MinValue ? 0 : (DateTime.UtcNow - _padRecoverDelayStartUtc).TotalSeconds;
+                    int remain = Math.Max(0, (int)Math.Ceiling(_padRecoverDelay - elapsed));
+                    if (remain > 0) SetPadRecoverStatus($"手柄已连接，约 {remain} 秒后推左摇杆触发", Accent);
+                    else SetPadRecoverStatus("等待即将结束，推一下左摇杆即可恢复", Accent);
+                    break;
+                case 2:
+                    if (!_padRecoverEnabled) SetPadRecoverStatus("自动恢复已关闭，可点「立即恢复」", TextSub);
+                    else SetPadRecoverStatus("等待已到：推一下左摇杆即可恢复（或点立即恢复）", Accent);
+                    break;
+                case 3: SetPadRecoverStatus("已启用被停用的设备，等待游戏切换到手柄模式…", Accent); break;
+                case 4: SetPadRecoverStatus("已恢复，游戏当前为手柄模式", Green); break;
+                case 10: SetPadRecoverStatus("未匹配到当前游戏版本的输入接口，未修改设备", Red); break;
+                case 11: SetPadRecoverStatus("没有可恢复的唯一 Xbox 手柄（可能已启用或有其他手柄）", Red); break;
+                case 12: SetPadRecoverStatus("恢复失败，请打开运行日志查看详情", Red); break;
+                case 13: SetPadRecoverStatus("没检测到 XInput 手柄（DualSense 不走此恢复）", Red); break;
+                case 14: SetPadRecoverStatus("设备本来就已启用，无需恢复", Green); break;
+                default: SetPadRecoverStatus("恢复状态未知（" + state + "）", TextSub); break;
+            }
+        }
+
+        private void TriggerPadRecoverNow()
+        {
+            if (!(_gamepadEnabled && _gamepadRequested && _gamepadInjected && _gameSeen))
+            {
+                UpdatePadRecoverUi(ReadRegInt("PadRecoverState", 0));
+                return;
+            }
+            try
+            {
+                using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(RegKey);
+                key?.SetValue("PadRecoverManual", 1);
+                _padRecoverNowBtn.Enabled = false;
+                SetPadRecoverStatus("已发送手动恢复指令，等待游戏主线程执行…", Accent);
+            }
+            catch
+            {
+                SetPadRecoverStatus("发送手动恢复指令失败（注册表不可写）", Red);
+            }
         }
 
         private void DisableGamepad()
@@ -1598,6 +1807,10 @@ namespace PetitPlanetTool
                 if (key?.GetValue("AutoExitWithGame") is int ae) _autoExit = ae != 0;
                 if (key?.GetValue("AutoStartGame") is int ast) _autoStart = ast != 0;
                 if (key?.GetValue("InputDebug") is int idbg) _inputDebug = idbg != 0;
+                if (key?.GetValue("PadRecoverEnabled") is int pre) _padRecoverEnabled = pre != 0;
+                else _padRecoverEnabled = true;
+                if (key?.GetValue("PadRecoverDelaySec") is int prd) _padRecoverDelay = Math.Clamp(prd, 0, 180);
+                else _padRecoverDelay = 30;
             }
             catch { }
             // 启动时清除 Shutdown 标志（避免上次关闭残留导致 DLL 一注入就卸载）
@@ -1724,6 +1937,14 @@ namespace PetitPlanetTool
                 if (_gamepadToggle.Checked) _gamepadToggle.Checked = false;
                 if (_touchToggle.Checked) _touchToggle.Checked = false;
 
+                _padRecoverEnabled = true;
+                _padRecoverBox.Checked = true;
+                _padRecoverDelay = 30;
+                _padRecoverSlider.Value = 30;
+                _padRecoverDelayValue.Text = PadRecoverDelayText(30);
+                _padRecoverLastState = -2;
+                _padRecoverDelayStartUtc = DateTime.MinValue;
+
                 _touchSensitivity = 100;
                 _sensSlider.Value = 100;
                 _touchDeadzone = 0;
@@ -1757,6 +1978,8 @@ namespace PetitPlanetTool
             SaveAutoExit();
             SaveInputDebug();
             SaveDsEnhanced();
+            SavePadRecoverEnabled(_padRecoverEnabled);
+            SavePadRecoverDelay(_padRecoverDelay);
             SaveCursorButton();
             SaveClickButton();
             SaveWheelMode();

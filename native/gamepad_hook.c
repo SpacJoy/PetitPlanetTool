@@ -780,9 +780,12 @@ static void unhook_xinput(void) {
     VirtualProtect(g_hook_target, g_hook_boundary, old, &old);
 }
 
+static void rv_clear_session(void);
+
 // 关闭：恢复子类化，停止 poll（不卸载 DLL，避免在窗口过程调用栈里 FreeLibrary 导致崩溃）
 static void shutdown_self(void) {
     log_line("[关闭] 工具箱已关闭，恢复子类化，停止 poll");
+    rv_clear_session();
     if (g_hwnd && g_orig) {
         SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, (LONG_PTR)g_orig);
         g_orig = NULL;
@@ -900,6 +903,631 @@ static int read_reg(const char* name) {
         RegCloseKey(key);
     }
     return (int)val;
+}
+
+// ============================================================================
+// 启动后恢复被 Unity InputSystem 停用的 XInput 手柄
+// ============================================================================
+// 目标游戏启动时会把 Unity InputSystem 里的实体 XInputControllerWindows 置为停用，
+// 只切 CsInputManagerUtil 控制模式并不会重新启用它。这里按 PetitPad 1.9.15 的链路：
+//   1. 从 Gamepad.current / Gamepad.all 的静态字段拿到游戏内全部手柄对象；
+//   2. 找出唯一的 XInputControllerWindows 实例，确认 flags(offset 0x160) 的 0x20 停用位；
+//   3. 在游戏主线程（本 DLL 的窗口定时器回调）通过 runtime_invoke 调一次
+//      InputSystem.EnableDevice(device)，只让 Unity 清标志，不写字段、不操作 Windows 设备。
+// 自动路径：注入后首次读到 XInput -> 等 PadRecoverDelaySec 秒 -> 左摇杆 |LX|+|LY| 连续 3 次 > 22000。
+// 手动路径：工具箱写 PadRecoverManual=1 -> 跳过等待和推杆判定，立即尝试一次。
+// 状态写回 PadRecoverState 供界面显示，0=空闲等待手柄。
+
+#define RV_STATE_IDLE 0
+#define RV_STATE_WAIT_DELAY 1
+#define RV_STATE_WAIT_INPUT 2
+#define RV_STATE_ENABLED 3
+#define RV_STATE_CONFIRMED 4
+#define RV_STATE_UNSUPPORTED 10
+#define RV_STATE_NO_DEVICE 11
+#define RV_STATE_FAILED 12
+#define RV_STATE_NO_PAD 13
+#define RV_STATE_ALREADY 14
+
+#define RV_STICK_THRESHOLD 22000
+#define RV_STICK_STREAK 3
+#define RV_FLAG_DISABLED 0x20
+#define RV_FLAG_DISABLED_MASK 0x1a0
+#define RV_DEVICE_FLAGS_OFFSET 0x160
+
+typedef struct {
+    void* cls_xinput;          // XInputControllerWindows 的 Il2CppClass*
+    void* cls_virtual;         // TouchScreenVirtualGamePad 的 Il2CppClass*
+    void* enable_method;       // InputSystem.EnableDevice 的 MethodInfo*
+    void** addr_current;       // Gamepad.current 静态字段地址
+    void** addr_all;           // Gamepad.all 的数组指针静态字段地址
+    int* addr_count;           // Gamepad.all 的数量静态字段地址
+    int has_get_enabled;       // InputDevice.get_enabled 签名已校验（确认 flags 偏移）
+} rv_info;
+
+static rv_info g_rv;
+static int g_rv_ready = 0;
+static DWORD g_rv_next_try = 0;
+static int g_rv_tries = 0;
+static int g_rv_gave_up = 0;
+static int g_rv_fail_logged = 0;
+
+static int g_rv_cfg_valid = 0;
+static DWORD g_rv_cfg_tick = 0;
+static int g_rv_cfg_auto = 1;
+static int g_rv_cfg_delay_sec = 30;
+
+static int g_rv_state = -1;
+static DWORD g_rv_mask = 0;
+static DWORD g_rv_first_tick = 0;
+static int g_rv_auto_attempted = 0;
+static int g_rv_success = 0;
+static int g_rv_stick_slot = -1;
+static int g_rv_stick_streak = 0;
+static DWORD g_rv_confirm_tick = 0;
+
+static int read_reg_default(const char* name, int def) {
+    HKEY key = NULL;
+    DWORD val = 0, size = sizeof(val), type = 0;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "Software\\PetitPlanetTool", 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        LONG rc = RegQueryValueExA(key, name, NULL, &type, (BYTE*)&val, &size);
+        RegCloseKey(key);
+        if (rc == ERROR_SUCCESS && type == REG_DWORD) return (int)val;
+    }
+    return def;
+}
+
+static void write_reg_dword(const char* name, DWORD val) {
+    HKEY key = NULL;
+    if (RegCreateKeyExA(HKEY_CURRENT_USER, "Software\\PetitPlanetTool", 0, NULL, 0, KEY_SET_VALUE, NULL, &key, NULL) == ERROR_SUCCESS) {
+        RegSetValueExA(key, name, 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
+        RegCloseKey(key);
+    }
+}
+
+static void rv_set_state(int state) {
+    if (g_rv_state == state) return;
+    g_rv_state = state;
+    write_reg_dword("PadRecoverState", (DWORD)state);
+}
+
+static void rv_clear_session(void) {
+    write_reg_dword("PadRecoverManual", 0);
+    g_rv_mask = 0;
+    g_rv_first_tick = 0;
+    g_rv_auto_attempted = 0;
+    g_rv_success = 0;
+    g_rv_stick_slot = -1;
+    g_rv_stick_streak = 0;
+    rv_set_state(RV_STATE_IDLE);
+}
+
+static int rv_mem_ok(const void* p, size_t n) {
+    if (!p || n == 0) return 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(p, &mbi, sizeof(mbi)) == 0) return 0;
+    if (mbi.State != MEM_COMMIT) return 0;
+    if ((mbi.Protect & PAGE_GUARD) || (mbi.Protect & PAGE_NOACCESS)) return 0;
+    if (mbi.RegionSize < n) return 0;
+    return 1;
+}
+
+static unsigned char* rv_method_code(void* method) {
+    if (!method) return NULL;
+    void* code = *(void**)((unsigned char*)method + 8);
+    if (!rv_mem_ok(code, 0x40)) return NULL;
+    return (unsigned char*)code;
+}
+
+// Gamepad.get_all 返回 ReadOnlyArray：解析两条 RIP 相对取静态字段的指令，拿到数组与数量。
+// 48 89 c8 | 48 8b 0d <disp> | 8b 15 <disp> | 48 89 08 c7 40 08 00 00 00 00 89 50 0c c3
+static int rv_parse_getall(unsigned char* p, unsigned char** out_all, unsigned char** out_count) {
+    static const unsigned char tail[14] = {
+        0x48, 0x89, 0x08, 0xc7, 0x40, 0x08, 0x00, 0x00,
+        0x00, 0x00, 0x89, 0x50, 0x0c, 0xc3
+    };
+    if (!rv_mem_ok(p, 0x30)) return 0;
+    if (p[0] != 0x48 || p[1] != 0x89 || p[2] != 0xc8) return 0;
+    if (p[3] != 0x48 || p[4] != 0x8b || p[5] != 0x0d) return 0;
+    if (p[0x0a] != 0x8b || p[0x0b] != 0x15) return 0;
+    if (memcmp(p + 0x10, tail, sizeof(tail)) != 0) return 0;
+    int d1 = *(int*)(p + 6);
+    int d2 = *(int*)(p + 0x0c);
+    unsigned char* all = p + 0x0a + d1;
+    unsigned char* count = p + 0x10 + d2;
+    if (!rv_mem_ok(all, sizeof(void*)) || !rv_mem_ok(count, sizeof(int))) return 0;
+    *out_all = all;
+    *out_count = count;
+    return 1;
+}
+
+// Gamepad.get_current: 48 8b 05 <disp32> c3
+static unsigned char* rv_parse_current(unsigned char* p) {
+    // 指令共 7 字节（48 8B 05 + disp32），C3 在偏移 7
+    if (!rv_mem_ok(p, 0x10)) return NULL;
+    if (p[0] != 0x48 || p[1] != 0x8b || p[2] != 0x05 || p[7] != 0xc3) return NULL;
+    unsigned char* g = p + 7 + *(int*)(p + 3);
+    return rv_mem_ok(g, sizeof(void*)) ? g : NULL;
+}
+
+// Gamepad.MakeCurrent: 48 89 0d <disp32> c3，与 get_current 必须读写同一静态字段
+static unsigned char* rv_parse_makecurrent(unsigned char* p) {
+    if (!rv_mem_ok(p, 0x10)) return NULL;
+    if (p[0] != 0x48 || p[1] != 0x89 || p[2] != 0x0d || p[7] != 0xc3) return NULL;
+    unsigned char* g = p + 7 + *(int*)(p + 3);
+    return rv_mem_ok(g, sizeof(void*)) ? g : NULL;
+}
+
+// InputSystem.EnableDevice(InputDevice) 的 IL2CPP 包装：先查 class init，再跳到真实实现。
+static int rv_is_enable_code(unsigned char* p) {
+    static const unsigned char head[8] = { 0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce };
+    static const unsigned char mov_rcx[3] = { 0x48, 0x8b, 0x0d };
+    static const unsigned char cmp_inited[4] = { 0x83, 0x79, 0x20, 0x00 };
+    static const unsigned char tail[15] = {
+        0x48, 0x89, 0xf2, 0x41, 0xb0, 0x01, 0x45, 0x31,
+        0xc9, 0x48, 0x83, 0xc4, 0x20, 0x5e, 0xe9
+    };
+    if (!rv_mem_ok(p, 0x30)) return 0;
+    if (memcmp(p, head, sizeof(head)) != 0) return 0;
+    if (memcmp(p + 8, mov_rcx, sizeof(mov_rcx)) != 0) return 0;
+    if (memcmp(p + 0x0f, cmp_inited, sizeof(cmp_inited)) != 0) return 0;
+    if (memcmp(p + 0x21, tail, sizeof(tail)) != 0) return 0;
+    return 1;
+}
+
+// InputDevice.get_enabled 的固定序言：mov eax,[rcx+0x160]; test eax,0x120
+static int rv_is_enabled_getter(unsigned char* p) {
+    static const unsigned char head[16] = {
+        0x56, 0x48, 0x83, 0xec, 0x30, 0x8b, 0x81, 0x60,
+        0x01, 0x00, 0x00, 0xa9, 0x20, 0x01, 0x00, 0x00
+    };
+    if (!rv_mem_ok(p, sizeof(head))) return 0;
+    return memcmp(p, head, sizeof(head)) == 0;
+}
+
+// 诊断：把扫描到的候选类和关键方法字节拼成一行，失败时写入日志
+static char g_rv_diag[2400];
+static int g_rv_diag_len = 0;
+static char g_rv_diag_last[2400] = "";
+
+static void rv_diag_reset(void) {
+    g_rv_diag_len = 0;
+    g_rv_diag[0] = 0;
+}
+
+static void rv_diag_append(const char* fmt, ...) {
+    if (g_rv_diag_len >= (int)sizeof(g_rv_diag) - 2) return;
+    int left = (int)sizeof(g_rv_diag) - g_rv_diag_len - 1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnprintf_s(g_rv_diag + g_rv_diag_len, (size_t)left, _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n < 0) g_rv_diag_len = (int)strlen(g_rv_diag);
+    else g_rv_diag_len += n;
+}
+
+static void rv_diag_hex(const unsigned char* p, int n) {
+    if (!rv_mem_ok(p, (size_t)n)) {
+        rv_diag_append(" <不可读>");
+        return;
+    }
+    for (int i = 0; i < n; i++) rv_diag_append("%02X", p[i]);
+}
+
+static void rv_diag_candidate(const char* cls, const char* method, void* m, int dump_len) {
+    unsigned char* raw = (unsigned char*)m;
+    void* q0 = *(void**)(raw + 0);
+    void* q1 = *(void**)(raw + 8);
+    void* q2 = *(void**)(raw + 16);
+    rv_diag_append(" %s.%s mi=%p [0]=%p [8]=%p [16]=%p:", cls, method, m, q0, q1, q2);
+    unsigned char* code = (unsigned char*)q1;
+    if (!code) rv_diag_append(" <空>");
+    else rv_diag_hex(code, dump_len);
+    rv_diag_append("\n");
+}
+
+static int rv_scan_metadata(void) {
+    rv_diag_reset();
+    rv_diag_append(" 表域=%p 取程序集=%p 取镜像=%p 类数=%p 取类=%p 类名=%p 取方法=%p 方法名=%p\n",
+        g_table[IDX_DOMAIN_GET], g_table[IDX_DOMAIN_GET_ASSEMBLIES], g_table[IDX_ASSEMBLY_GET_IMAGE],
+        g_table[IDX_IMAGE_GET_CLASS_COUNT], g_table[IDX_IMAGE_GET_CLASS], g_table[IDX_CLASS_GET_NAME],
+        g_table[IDX_CLASS_GET_METHODS], g_table[IDX_METHOD_GET_NAME]);
+    if (!g_table[IDX_DOMAIN_GET] || !g_table[IDX_DOMAIN_GET_ASSEMBLIES] || !g_table[IDX_ASSEMBLY_GET_IMAGE] ||
+        !g_table[IDX_IMAGE_GET_CLASS_COUNT] || !g_table[IDX_IMAGE_GET_CLASS] || !g_table[IDX_CLASS_GET_NAME] ||
+        !g_table[IDX_CLASS_GET_METHODS] || !g_table[IDX_METHOD_GET_NAME]) {
+        rv_diag_append(" 结论：API 表存在空项\n");
+        return 0;
+    }
+
+    rv_info t;
+    ZeroMemory(&t, sizeof(t));
+    unsigned char* cur_target = NULL;
+    unsigned char* mc_target = NULL;
+    unsigned char* all_addr = NULL;
+    unsigned char* count_addr = NULL;
+
+    fn0 domain_get = (fn0)g_table[IDX_DOMAIN_GET];
+    fn2s dga = (fn2s)g_table[IDX_DOMAIN_GET_ASSEMBLIES];
+    fn1 agi = (fn1)g_table[IDX_ASSEMBLY_GET_IMAGE];
+    fn1 igcc = (fn1)g_table[IDX_IMAGE_GET_CLASS_COUNT];
+    fn2i igc = (fn2i)g_table[IDX_IMAGE_GET_CLASS];
+    fn1c cgn = (fn1c)g_table[IDX_CLASS_GET_NAME];
+    fn2iter cgm = (fn2iter)g_table[IDX_CLASS_GET_METHODS];
+    fn1c mgn = (fn1c)g_table[IDX_METHOD_GET_NAME];
+
+    void* domain = domain_get();
+    if (!domain) { rv_diag_append(" 结论：domain 为空\n"); return 0; }
+    size_t asm_count = 0;
+    void** asms = dga(domain, &asm_count);
+    rv_diag_append(" domain=%p 程序集=%p 数量=%zu\n", domain, asms, asm_count);
+    if (!asms || asm_count == 0 || asm_count > 4096) { rv_diag_append(" 结论：程序集数组异常\n"); return 0; }
+
+    size_t total_classes = 0, total_methods = 0;
+    int hit_gamepad = 0, hit_inputsystem = 0, hit_inputdevice = 0;
+    for (size_t a = 0; a < asm_count; a++) {
+        void* img = agi(asms[a]);
+        if (!img) continue;
+        size_t cc = (size_t)igcc(img);
+        if (cc == 0 || cc > 200000) continue;
+        for (size_t c = 0; c < cc; c++) {
+            void* cls = igc(img, c);
+            if (!cls) continue;
+            const char* nm = cgn(cls);
+            if (!nm) continue;
+            total_classes++;
+            int kind = 0; // 1=Gamepad 2=InputSystem 3=InputDevice
+            if (!strcmp(nm, "XInputControllerWindows")) {
+                t.cls_xinput = cls;
+                rv_diag_append(" 类 XInputControllerWindows = %p\n", cls);
+            } else if (!strcmp(nm, "TouchScreenVirtualGamePad")) {
+                t.cls_virtual = cls;
+                rv_diag_append(" 类 TouchScreenVirtualGamePad = %p\n", cls);
+            } else if (!strcmp(nm, "Gamepad")) { kind = 1; hit_gamepad++; rv_diag_append(" 类 Gamepad = %p\n", cls); }
+            else if (!strcmp(nm, "InputSystem")) { kind = 2; hit_inputsystem++; rv_diag_append(" 类 InputSystem = %p\n", cls); }
+            else if (!strcmp(nm, "InputDevice")) { kind = 3; hit_inputdevice++; rv_diag_append(" 类 InputDevice = %p\n", cls); }
+            else continue;
+            if (!kind) continue;
+
+            void* iter = NULL;
+            void* m;
+            while ((m = cgm(cls, &iter))) {
+                total_methods++;
+                const char* mn = mgn(m);
+                if (!mn) continue;
+                int want_dump = 0;
+                if (kind == 1) {
+                    if (!strcmp(mn, "get_all")) {
+                        want_dump = 1;
+                        unsigned char* code = rv_method_code(m);
+                        unsigned char* ga = NULL;
+                        unsigned char* ca = NULL;
+                        if (code && rv_parse_getall(code, &ga, &ca)) {
+                            all_addr = ga;
+                            count_addr = ca;
+                        }
+                    } else if (!strcmp(mn, "get_current")) {
+                        want_dump = 1;
+                        unsigned char* code = rv_method_code(m);
+                        unsigned char* g = code ? rv_parse_current(code) : NULL;
+                        if (g) cur_target = g;
+                    } else if (!strcmp(mn, "MakeCurrent")) {
+                        want_dump = 1;
+                        unsigned char* code = rv_method_code(m);
+                        unsigned char* g = code ? rv_parse_makecurrent(code) : NULL;
+                        if (g) mc_target = g;
+                    }
+                } else if (kind == 2) {
+                    if (!strcmp(mn, "EnableDevice")) {
+                        want_dump = 1;
+                        unsigned char* code = rv_method_code(m);
+                        if (code && rv_is_enable_code(code)) t.enable_method = m;
+                    }
+                } else {
+                    if (!strcmp(mn, "get_enabled")) {
+                        want_dump = 1;
+                        unsigned char* code = rv_method_code(m);
+                        if (code && rv_is_enabled_getter(code)) t.has_get_enabled = 1;
+                    }
+                }
+                if (want_dump && g_rv_diag_len < 1800)
+                    rv_diag_candidate(kind == 1 ? "Gamepad" : (kind == 2 ? "InputSystem" : "InputDevice"), mn, m,
+                        (!strcmp(mn, "get_all") || !strcmp(mn, "get_current") || !strcmp(mn, "MakeCurrent")) ? 0x18 : 0x30);
+            }
+        }
+    }
+
+    rv_diag_append(" 扫描：类=%zu 方法=%zu Gamepad=%d InputSystem=%d InputDevice=%d\n",
+        total_classes, total_methods, hit_gamepad, hit_inputsystem, hit_inputdevice);
+    rv_diag_append(" 结果：XInput类=%p 虚拟类=%p EnableDevice=%p get_enabled=%d current全局=%p MakeCurrent全局=%p all全局=%p count全局=%p\n",
+        t.cls_xinput, t.cls_virtual, t.enable_method, t.has_get_enabled, cur_target, mc_target, all_addr, count_addr);
+
+    if (!t.cls_xinput || !t.cls_virtual || !t.enable_method || !t.has_get_enabled) { rv_diag_append(" 结论：类/方法缺失或签名不符\n"); return 0; }
+    if (!cur_target || !mc_target || cur_target != mc_target) { rv_diag_append(" 结论：current/MakeCurrent 全局不一致\n"); return 0; }
+    if (!all_addr || !count_addr) { rv_diag_append(" 结论：get_all 静态字段未解析\n"); return 0; }
+    rv_diag_append(" 结论：校验通过\n");
+    t.addr_current = (void**)cur_target;
+    t.addr_all = (void**)all_addr;
+    t.addr_count = (int*)count_addr;
+    g_rv = t;
+    g_rv_ready = 1;
+    return 1;
+}
+
+static int rv_ensure(DWORD now, int force) {
+    if (g_rv_ready) return 1;
+    if (force) {
+        g_rv_gave_up = 0;
+        g_rv_tries = 0;
+    } else {
+        if (g_rv_gave_up) return 0;
+        if (g_rv_next_try && (int)(now - g_rv_next_try) < 0) return 0;
+    }
+    g_rv_next_try = now + 1000;
+    g_rv_tries++;
+    if (rv_scan_metadata()) {
+        g_rv_fail_logged = 0;
+        void* cur = *(void**)g_rv.addr_current;
+        void* arr = *(void**)g_rv.addr_all;
+        int cnt = *(int*)g_rv.addr_count;
+        log_line("[设备恢复] 元数据签名校验通过：Gamepad.all count=%d current=%p（只处理唯一的实体 XInput）", cnt, cur);
+        if (arr && cnt > 0 && cnt <= 32 && rv_mem_ok(arr, 0x20 + (size_t)cnt * 8)) {
+            for (int i = 0; i < cnt; i++) {
+                void* obj = *(void**)((unsigned char*)arr + 0x20 + (size_t)i * 8);
+                if (!rv_mem_ok(obj, RV_DEVICE_FLAGS_OFFSET + 4)) continue;
+                if (*(void**)obj != g_rv.cls_xinput) continue;
+                DWORD fl = *(DWORD*)((unsigned char*)obj + RV_DEVICE_FLAGS_OFFSET);
+                log_line("[设备恢复] 实体 XInput index=%d ptr=%p flags=%08X%s", i, obj, fl,
+                    (fl & RV_FLAG_DISABLED) ? "（当前被停用）" : "");
+            }
+        }
+        return 1;
+    }
+    if (!g_rv_fail_logged) {
+        log_line("[设备恢复] 游戏输入设备元数据尚未就绪或签名不匹配，未修改任何设备，继续重试");
+        g_rv_fail_logged = 1;
+    }
+    if (strcmp(g_rv_diag_last, g_rv_diag) != 0) {
+        strncpy_s(g_rv_diag_last, sizeof(g_rv_diag_last), g_rv_diag, _TRUNCATE);
+        log_line("[设备恢复诊断] 第 %d 次解析结果：\n%s", g_rv_tries, g_rv_diag);
+    }
+    if (!force && g_rv_tries >= 120) {
+        g_rv_gave_up = 1;
+        log_line("[设备恢复] 已尝试解析 %d 次仍未匹配当前游戏版本，停止自动解析（可点立即恢复重试）", g_rv_tries);
+    }
+    return 0;
+}
+
+static void rv_refresh_cfg(DWORD now) {
+    if (g_rv_cfg_valid && (DWORD)(now - g_rv_cfg_tick) < 250) return;
+    g_rv_cfg_tick = now;
+    g_rv_cfg_valid = 1;
+    g_rv_cfg_auto = read_reg_default("PadRecoverEnabled", 1) != 0;
+    int d = read_reg_default("PadRecoverDelaySec", 30);
+    if (d < 0) d = 0;
+    if (d > 3600) d = 3600;
+    g_rv_cfg_delay_sec = d;
+}
+
+static int rv_snapshot(void** sole_out, void** current_out, int* reg_out, int* count_out) {
+    if (!g_rv_ready) return 0;
+    void* arr = *(void**)g_rv.addr_all;
+    int cnt = *(int*)g_rv.addr_count;
+    void* cur = *(void**)g_rv.addr_current;
+    if (cnt < 0 || cnt > 32) return 0;
+    void* sole = NULL;
+    int reg = 0;
+    if (arr) {
+        if (!rv_mem_ok(arr, 0x20 + (size_t)cnt * 8)) return 0;
+        size_t cap = *(size_t*)((unsigned char*)arr + 0x18);
+        if (cap < (size_t)cnt) return 0;
+        for (int i = 0; i < cnt; i++) {
+            void* obj = *(void**)((unsigned char*)arr + 0x20 + (size_t)i * 8);
+            if (!rv_mem_ok(obj, RV_DEVICE_FLAGS_OFFSET + 4)) continue;
+            if (*(void**)obj == g_rv.cls_xinput) {
+                sole = obj;
+                reg++;
+            }
+        }
+    }
+    *sole_out = sole;
+    *current_out = cur;
+    *reg_out = reg;
+    *count_out = cnt;
+    return 1;
+}
+
+static void rv_attempt(int manual, DWORD now) {
+    if (!rv_ensure(now, 1)) {
+        log_line("[设备恢复] %s：输入设备元数据未就绪或签名不匹配，未执行", manual ? "手动触发" : "自动触发");
+        rv_set_state(RV_STATE_UNSUPPORTED);
+        return;
+    }
+
+    void* sole = NULL;
+    void* cur = NULL;
+    int reg = 0, cnt = 0;
+    if (!rv_snapshot(&sole, &cur, &reg, &cnt)) {
+        log_line("[设备恢复] 读取 Gamepad.all 失败，本次未修改设备");
+        rv_set_state(RV_STATE_NO_DEVICE);
+        return;
+    }
+    if (reg != 1) {
+        log_line("[设备恢复] 未执行：实体 XInputControllerWindows 数量=%d（Gamepad.all 总数=%d），只处理唯一一个", reg, cnt);
+        rv_set_state(RV_STATE_NO_DEVICE);
+        return;
+    }
+    int is_virtual = (cur && rv_mem_ok(cur, sizeof(void*)) && *(void**)cur == g_rv.cls_virtual);
+    if (!is_virtual && cur != sole) {
+        log_line("[设备恢复] 未执行：当前手柄不是这个实体 XInput（current=%p virtual=%d），等待游戏指向它或虚拟手柄", cur, is_virtual);
+        rv_set_state(RV_STATE_NO_DEVICE);
+        return;
+    }
+
+    DWORD before = *(volatile DWORD*)((unsigned char*)sole + RV_DEVICE_FLAGS_OFFSET);
+    if (!(before & RV_FLAG_DISABLED)) {
+        if ((before & RV_FLAG_DISABLED_MASK) == 0) {
+            log_line("[设备恢复] %p flags=%08X 没有停用位，设备已启用，无需恢复", sole, before);
+            g_rv_success = 1;
+            g_rv_auto_attempted = 1;
+            rv_set_state(RV_STATE_ALREADY);
+        } else {
+            log_line("[设备恢复] %p flags=%08X 不是已知的可恢复停用状态（缺 0x20 位），未修改", sole, before);
+            rv_set_state(RV_STATE_NO_DEVICE);
+        }
+        return;
+    }
+
+    log_line("[设备恢复] %s：对设备 %p（flags=%08X）在游戏主线程调用 InputSystem.EnableDevice 一次",
+        manual ? "手动触发" : "自动触发", sole, before);
+    void* params[1];
+    params[0] = sole;
+    void* exc = NULL;
+    fn_invoke invoke = (fn_invoke)g_table[IDX_RUNTIME_INVOKE];
+    invoke(g_rv.enable_method, NULL, params, &exc);
+    if (exc) {
+        log_line("[设备恢复] EnableDevice 抛出托管异常 %p，本次停止，不重试自动路径", exc);
+        rv_set_state(RV_STATE_FAILED);
+        return;
+    }
+    DWORD after = *(volatile DWORD*)((unsigned char*)sole + RV_DEVICE_FLAGS_OFFSET);
+    int clean = ((after & RV_FLAG_DISABLED_MASK) == 0);
+    log_line("[设备恢复] EnableDevice 返回：flags=%08X -> %08X，已恢复=%d", before, after, clean);
+    if (!clean) {
+        rv_set_state(RV_STATE_FAILED);
+        return;
+    }
+    g_rv_success = 1;
+    g_rv_auto_attempted = 1;
+    g_rv_confirm_tick = now;
+    g_current_mode = -1; // 让正常自动切换流程重新下发 ChangeControlModeByGM(2)
+    log_line("[设备恢复] 设备已启用，等待游戏自然选用；已清空模式缓存，下一帧重新下发手柄模式");
+    rv_set_state(RV_STATE_ENABLED);
+}
+
+static void recover_poll(int gamepad_on) {
+    DWORD now = GetTickCount();
+    rv_refresh_cfg(now);
+    int manual = read_reg("PadRecoverManual");
+
+    if (!gamepad_on) {
+        if (g_rv_mask != 0 || g_rv_success || g_rv_auto_attempted || g_rv_state == RV_STATE_WAIT_DELAY || g_rv_state == RV_STATE_WAIT_INPUT) {
+            rv_clear_session();
+        } else if (read_reg("PadRecoverManual")) {
+            write_reg_dword("PadRecoverManual", 0);
+        }
+        if (g_rv_state < 0) rv_set_state(RV_STATE_IDLE);
+        return;
+    }
+    if (!g_xinput) {
+        if (manual) {
+            write_reg_dword("PadRecoverManual", 0);
+            log_line("[设备恢复] 手动触发失败：没有加载到 XInput 接口");
+            rv_set_state(RV_STATE_NO_PAD);
+        }
+        return;
+    }
+
+    DWORD mask = 0;
+    int best_slot = -1;
+    int best_mag = 0;
+    for (int slot = 0; slot < 4; slot++) {
+        XINPUT_STATE st;
+        if (g_xinput(slot, &st) != 0) continue;
+        mask |= 1u << slot;
+        int mag = abs((int)st.Gamepad.sThumbLX) + abs((int)st.Gamepad.sThumbLY);
+        if (mag > best_mag) {
+            best_mag = mag;
+            best_slot = slot;
+        }
+    }
+
+    if (mask == 0) {
+        if (g_rv_mask != 0) {
+            log_line("[设备恢复] XInput 手柄已断开，清除本次会话的恢复状态");
+            g_rv_mask = 0;
+            g_rv_first_tick = 0;
+            g_rv_auto_attempted = 0;
+            g_rv_success = 0;
+            g_rv_stick_slot = -1;
+            g_rv_stick_streak = 0;
+            rv_set_state(RV_STATE_IDLE);
+        } else if (g_rv_state < 0) {
+            rv_set_state(RV_STATE_IDLE);
+        }
+        if (manual) {
+            write_reg_dword("PadRecoverManual", 0);
+            log_line("[设备恢复] 手动触发失败：没有检测到 XInput 手柄（DualSense 走 HID，不在此路径）");
+            rv_set_state(RV_STATE_NO_PAD);
+        }
+        return;
+    }
+
+    if (g_rv_mask == 0) {
+        g_rv_first_tick = now;
+        g_rv_auto_attempted = 0;
+        g_rv_success = 0;
+        g_rv_stick_slot = -1;
+        g_rv_stick_streak = 0;
+        log_line("[设备恢复] 发现 XInput 手柄（槽位掩码 0x%lX）：自动恢复=%s，等待 %d 秒后推左摇杆触发",
+            (unsigned long)mask, g_rv_cfg_auto ? "开" : "关", g_rv_cfg_delay_sec);
+        rv_set_state(g_rv_cfg_auto ? RV_STATE_WAIT_DELAY : RV_STATE_IDLE);
+    }
+    g_rv_mask = mask;
+
+    DWORD delay_ms = (DWORD)g_rv_cfg_delay_sec * 1000u;
+    int auto_ready = g_rv_cfg_auto && ((DWORD)(now - g_rv_first_tick) >= delay_ms);
+    if (!g_rv_success && !g_rv_auto_attempted && g_rv_state >= 0 && g_rv_state < 10) {
+        if (!g_rv_cfg_auto) {
+            if (g_rv_state == RV_STATE_WAIT_DELAY || g_rv_state == RV_STATE_WAIT_INPUT) rv_set_state(RV_STATE_IDLE);
+        } else if (auto_ready) {
+            if (g_rv_state == RV_STATE_WAIT_DELAY || g_rv_state == RV_STATE_IDLE) {
+                log_line("[设备恢复] 等待时间已到：推左摇杆（阈值 %d，连续 %d 次）或点「立即恢复」", RV_STICK_THRESHOLD, RV_STICK_STREAK);
+                rv_set_state(RV_STATE_WAIT_INPUT);
+            }
+        } else if (g_rv_state == RV_STATE_WAIT_INPUT || g_rv_state == RV_STATE_IDLE) {
+            rv_set_state(RV_STATE_WAIT_DELAY);
+        }
+    }
+
+    if (g_rv_cfg_auto && !g_rv_ready && !g_rv_gave_up) rv_ensure(now, 0);
+
+    if (manual) {
+        write_reg_dword("PadRecoverManual", 0);
+        log_line("[设备恢复] 收到手动触发，跳过等待与推杆判定");
+        rv_attempt(1, now);
+        return;
+    }
+
+    if (g_rv_success) {
+        if (g_rv_state == RV_STATE_ENABLED && g_m_getctrl && (DWORD)(now - g_rv_confirm_tick) >= 100) {
+            g_rv_confirm_tick = now;
+            int actual = call_static_int(g_m_getctrl);
+            if (actual == MODE_GAMEPAD) {
+                log_line("[设备恢复] 确认：游戏当前控制模式已到手柄(2)");
+                rv_set_state(RV_STATE_CONFIRMED);
+            }
+        }
+        return;
+    }
+
+    if (g_rv_cfg_auto && !g_rv_auto_attempted && auto_ready) {
+        if (best_slot >= 0 && best_mag > RV_STICK_THRESHOLD) {
+            if (g_rv_stick_slot == best_slot) g_rv_stick_streak++;
+            else {
+                g_rv_stick_slot = best_slot;
+                g_rv_stick_streak = 1;
+            }
+            if (g_rv_stick_streak >= RV_STICK_STREAK) {
+                g_rv_auto_attempted = 1;
+                log_line("[设备恢复] 自动触发：槽位 %d 左摇杆幅度 %d（连续 %d 次超过 %d）", best_slot, best_mag, g_rv_stick_streak, RV_STICK_THRESHOLD);
+                rv_attempt(0, now);
+            }
+        } else {
+            g_rv_stick_streak = 0;
+        }
+    } else {
+        g_rv_stick_streak = 0;
+    }
 }
 
 // 切到触屏模式 + 开多点触控
@@ -1360,7 +1988,10 @@ static void poll(void) {
         if (touch) touch_mode_on();
         else if (prev == 1) touch_mode_off();
     }
-    if (g_touch_flag == 1) return;  // 触屏模式下，跳过手柄/键盘自动切换
+    if (g_touch_flag == 1) {
+        recover_poll(0);
+        return;
+    }  // 触屏模式下，跳过手柄/键盘自动切换
 
     // 焦点恢复后的第一帧：重新上报控制模式，让游戏重建手柄设备绑定
     if (g_resync_pending) {
@@ -1370,6 +2001,9 @@ static void poll(void) {
 
     // 手柄双向切换开关检测（从注册表读）
     int gamepad_on = read_reg("GamepadMode");
+
+    // 启动后恢复被 Unity InputSystem 停用的 XInput 手柄（等待/推杆/手动指令）
+    recover_poll(gamepad_on);
 
     if (gamepad_on) {
         int gp = gamepad_active();
